@@ -1,0 +1,99 @@
+# Estuary Console · Agent 任务运行台
+
+一个用 Go 写的单机版多 Agent 任务运行台：输入一个问题，**分析师**与**挑刺者**并行执行，**总结者**汇总成最终结论。页面通过 SSE 实时显示每个 Agent 的状态，刷新或断线重连都能从数据库补齐进度。
+
+默认使用 Mock Agent，**不需要任何 API Key 就能完整跑通**；配置环境变量后可切换到任意 OpenAI 兼容接口。
+
+## 快速开始
+
+```bash
+go run ./cmd/server
+# 打开 http://localhost:8080
+```
+
+演示单个 Agent 失败与重试：在问题里加上 `[fail-critic]`（或 `[fail-analyst]` / `[fail-summarizer]`），该 Agent 首次会失败、任务标记为「部分完成」，点「重试」后恢复。
+
+## 接入真实模型
+
+```bash
+LLM_API_KEY=sk-... \
+LLM_MODEL=gpt-4o-mini \
+LLM_BASE_URL=https://api.openai.com/v1 \
+go run ./cmd/server
+```
+
+API Key 只从环境变量读取，不落库、不进仓库。
+
+## 配置
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `ADDR` | `:8080` | 监听地址 |
+| `DB_PATH` | `data/estuary.db` | SQLite 文件路径 |
+| `LLM_API_KEY` | 空 | 设置后启用真实模型（需同时设置 `LLM_MODEL`） |
+| `LLM_MODEL` | 空 | 模型名 |
+| `LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容接口地址 |
+| `LLM_MAX_TOKENS` | `1200` | 单个 Agent 最大输出 Token |
+| `TASK_TIMEOUT` | `120s` | 单任务整体超时 |
+| `MAX_CONCURRENCY` | `3` | 全局 Agent 并发上限 |
+| `MOCK_DELAY` | `900ms` | Mock Agent 基础延迟 |
+
+## 架构
+
+```text
+浏览器 (html/template + 原生 EventSource)
+        ↓ HTTP / SSE
+Chi 路由 → Handler → Runner 调度器
+              goroutine 并行 + context 取消/超时
+                    ↙            ↘
+            Mock Agent      OpenAI 兼容 Agent
+                         ↓
+              SQLite：tasks / agent_runs / events
+```
+
+关键设计：
+
+- **事件先落库、再推送**。每个状态变化先写 `events` 表再经 SSE 发出，浏览器用 `Last-Event-ID` 断线补齐，刷新页面不丢进度。
+- **部分完成是一等状态**。分析师或挑刺者单个失败时，总结者基于其余结果继续，任务标记为 `partial`，失败的 Agent 可单独重试并触发重新总结。
+- **取消是真的取消**。任务级 `context` 贯穿到每个 Agent，点取消后 goroutine 和在途 HTTP 请求一起停。
+- **护栏**：并发上限、任务超时、单 Agent Token 上限、问题长度上限。
+
+目录：
+
+```text
+cmd/server/          入口与优雅停机
+internal/config/     环境变量配置
+internal/domain/     核心类型与状态机
+internal/store/      SQLite 持久化（手写 SQL）
+internal/agent/      Agent 接口、Mock、OpenAI 兼容实现
+internal/runner/     并行调度、取消、重试、汇总
+internal/events/     SSE 事件广播
+internal/web/        Chi 路由、页面模板、SSE 接口
+```
+
+## 接口
+
+```text
+POST /tasks                    创建并启动任务（表单 prompt）
+GET  /tasks/{id}               任务详情页
+GET  /tasks/{id}/events        SSE 实时进度（支持 Last-Event-ID 补齐）
+POST /tasks/{id}/cancel        取消任务
+POST /agent-runs/{id}/retry    重试单个失败/取消的 Agent
+GET  /healthz                  健康检查
+```
+
+## 测试与部署
+
+```bash
+go test ./...
+docker build -t estuary-console .
+docker run -p 8080:8080 -v estuary-data:/data estuary-console
+```
+
+## 路线图
+
+- [ ] LLM 流式输出（逐字推送到页面）
+- [ ] 自定义 Agent 角色与数量
+- [ ] 任务克隆重跑、结果导出 Markdown
+- [ ] 部署到公网时的访问密码
+- [ ] 多轮辩论模式（分析师 ↔ 挑刺者互驳后再总结）

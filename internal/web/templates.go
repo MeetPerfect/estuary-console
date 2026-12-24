@@ -1,0 +1,138 @@
+package web
+
+const pageTemplates = `
+{{define "style"}}
+<style>
+  :root { color-scheme: dark; --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#2ea043; --warn:#d29922; --bad:#f85149; --info:#58a6ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+  main { max-width: 880px; margin: 0 auto; padding: 32px 20px 64px; }
+  a { color: var(--info); text-decoration: none; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  h2 { font-size: 17px; margin: 28px 0 12px; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 24px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 14px; }
+  textarea { width:100%; min-height:96px; background:#0d1117; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:12px; font-size:15px; resize:vertical; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:9px 18px; font-size:14px; cursor:pointer; margin-top:12px; }
+  button.secondary { background:transparent; border:1px solid var(--border); color:var(--text); }
+  button.danger { background:transparent; border:1px solid var(--bad); color:var(--bad); }
+  .badge { display:inline-block; padding:2px 10px; border-radius:999px; font-size:12px; border:1px solid var(--border); color:var(--muted); }
+  .badge.running { color:var(--info); border-color:var(--info); }
+  .badge.succeeded { color:var(--accent); border-color:var(--accent); }
+  .badge.partial { color:var(--warn); border-color:var(--warn); }
+  .badge.failed, .badge.canceled { color:var(--bad); border-color:var(--bad); }
+  .row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .grow { flex:1; }
+  .muted { color:var(--muted); font-size:13px; }
+  .output { white-space:pre-wrap; word-break:break-word; line-height:1.65; font-size:14.5px; margin-top:10px; }
+  .error { color:var(--bad); font-size:14px; margin-top:10px; white-space:pre-wrap; }
+  .task-link { display:block; color:var(--text); }
+  .task-link:hover .card { border-color:var(--info); }
+  form.inline { display:inline; }
+  form.inline button { margin-top:0; padding:5px 12px; font-size:13px; }
+</style>
+{{end}}
+
+{{define "index"}}
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Estuary Console · Agent 任务运行台</title>{{template "style"}}</head>
+<body><main>
+  <h1>🌿 Estuary Console</h1>
+  <div class="sub">Agent 任务运行台 · 分析师与挑刺者并行，总结者收口 · 当前模式：{{.Mode}}</div>
+
+  <div class="card">
+    <form method="post" action="/tasks">
+      <textarea name="prompt" placeholder="输入一个问题或任务，例如：帮我规划一个 Go 学习路线，三个月能独立做 Web 项目" required></textarea>
+      {{if .Error}}<div class="error">{{.Error}}</div>{{end}}
+      <button type="submit">启动任务</button>
+      <span class="muted">小技巧：在问题里加 [fail-critic] 可以演示单个 Agent 失败与重试</span>
+    </form>
+  </div>
+
+  <h2>历史任务</h2>
+  {{range .Tasks}}
+  <a class="task-link" href="/tasks/{{.ID}}"><div class="card">
+    <div class="row">
+      <span class="grow">{{truncate .Prompt 80}}</span>
+      <span class="badge {{.Status}}">{{statusLabel .Status}}</span>
+      <span class="muted">{{timeFmt .CreatedAt}}</span>
+    </div>
+  </div></a>
+  {{else}}
+  <div class="card muted">还没有任务，哥哥在上面输入第一个问题试试。</div>
+  {{end}}
+</main></body></html>
+{{end}}
+
+{{define "panel"}}
+<div class="card">
+  <div class="row">
+    <span class="grow"><strong>{{.Task.Prompt}}</strong></span>
+    <span class="badge {{.Task.Status}}">{{statusLabel .Task.Status}}</span>
+  </div>
+  <div class="muted" style="margin-top:8px">创建于 {{timeFmt .Task.CreatedAt}} · 模式：{{.Mode}}</div>
+  {{if eq .Task.Status "running"}}
+  <form method="post" action="/tasks/{{.Task.ID}}/cancel">
+    <button class="danger" type="submit">取消任务</button>
+  </form>
+  {{end}}
+  {{if .Task.Error}}<div class="error">{{.Task.Error}}</div>{{end}}
+  {{if .Task.FinalOutput}}
+  <h2>最终结论</h2>
+  <div class="output">{{.Task.FinalOutput}}</div>
+  {{end}}
+</div>
+
+{{range .Runs}}
+<div class="card">
+  <div class="row">
+    <strong class="grow">{{.Name}}</strong>
+    <span class="muted">第 {{.Attempt}} 次尝试 · 耗时 {{duration .Duration}}{{if .CompletionTokens}} · Token {{.PromptTokens}}+{{.CompletionTokens}}{{end}}</span>
+    <span class="badge {{.Status}}">{{statusLabel .Status}}</span>
+    {{if or (eq .Status "failed") (eq .Status "canceled")}}
+    <form class="inline" method="post" action="/agent-runs/{{.ID}}/retry">
+      <button class="secondary" type="submit">重试</button>
+    </form>
+    {{end}}
+  </div>
+  {{if .Output}}<div class="output">{{.Output}}</div>{{end}}
+  {{if .Error}}<div class="error">{{.Error}}</div>{{end}}
+</div>
+{{end}}
+{{end}}
+
+{{define "detail"}}
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>任务详情 · Estuary Console</title>{{template "style"}}</head>
+<body><main>
+  <p><a href="/">← 返回任务列表</a></p>
+  <div id="panel">{{template "panel" .}}</div>
+</main>
+<script>
+(function () {
+  var taskID = "{{.Task.ID}}";
+  var terminal = {{if or (eq .Task.Status "succeeded") (eq .Task.Status "partial") (eq .Task.Status "failed") (eq .Task.Status "canceled")}}true{{else}}false{{end}};
+  if (terminal) return;
+  var source = new EventSource("/tasks/" + taskID + "/events");
+  var timer = null;
+  function refresh() {
+    clearTimeout(timer);
+    timer = setTimeout(function () {
+      fetch("/tasks/" + taskID + "/fragment")
+        .then(function (r) { return r.text(); })
+        .then(function (html) { document.getElementById("panel").innerHTML = html; });
+    }, 120);
+  }
+  ["task.started","agent.started","agent.succeeded","agent.failed","agent.canceled"].forEach(function (name) {
+    source.addEventListener(name, refresh);
+  });
+  source.addEventListener("task.finished", function () { refresh(); source.close(); });
+})();
+</script>
+</body></html>
+{{end}}
+`

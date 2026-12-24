@@ -1,0 +1,272 @@
+package web
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/MeetPerfect/estuary-console/internal/domain"
+	"github.com/MeetPerfect/estuary-console/internal/events"
+	"github.com/MeetPerfect/estuary-console/internal/runner"
+	"github.com/MeetPerfect/estuary-console/internal/store"
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+)
+
+type Server struct {
+	store  *store.Store
+	runner *runner.Runner
+	broker *events.Broker
+	mode   string
+	tmpl   *template.Template
+}
+
+func New(s *store.Store, r *runner.Runner, b *events.Broker, mode string) *Server {
+	tmpl := template.Must(template.New("").Funcs(template.FuncMap{
+		"statusLabel": statusLabel,
+		"timeFmt":     func(t time.Time) string { return t.Local().Format("01-02 15:04:05") },
+		"duration": func(d time.Duration) string {
+			if d <= 0 {
+				return "—"
+			}
+			return d.Round(10 * time.Millisecond).String()
+		},
+		"truncate": func(s string, n int) string {
+			if utf8.RuneCountInString(s) <= n {
+				return s
+			}
+			return string([]rune(s)[:n]) + "…"
+		},
+	}).Parse(pageTemplates))
+	return &Server{store: s, runner: r, broker: b, mode: mode, tmpl: tmpl}
+}
+
+func (s *Server) Handler() http.Handler {
+	r := chi.NewRouter()
+	r.Use(middleware.Recoverer)
+	r.Get("/", s.index)
+	r.Post("/tasks", s.createTask)
+	r.Get("/tasks/{id}", s.taskDetail)
+	r.Get("/tasks/{id}/fragment", s.taskFragment)
+	r.Get("/tasks/{id}/events", s.taskEvents)
+	r.Post("/tasks/{id}/cancel", s.cancelTask)
+	r.Post("/agent-runs/{id}/retry", s.retryRun)
+	r.Get("/healthz", s.healthz)
+	return r
+}
+
+type pageData struct {
+	Mode  string
+	Tasks []domain.Task
+	Task  domain.Task
+	Runs  []domain.AgentRun
+	Error string
+}
+
+func (s *Server) index(w http.ResponseWriter, req *http.Request) {
+	tasks, err := s.store.ListTasks(50)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.render(w, "index", pageData{Mode: s.mode, Tasks: tasks})
+}
+
+func (s *Server) createTask(w http.ResponseWriter, req *http.Request) {
+	prompt := strings.TrimSpace(req.FormValue("prompt"))
+	if prompt == "" || utf8.RuneCountInString(prompt) > 8000 {
+		tasks, _ := s.store.ListTasks(50)
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, "index", pageData{Mode: s.mode, Tasks: tasks, Error: "问题不能为空，且不超过 8000 字。"})
+		return
+	}
+	taskID := newID("task")
+	task := domain.Task{ID: taskID, Prompt: prompt, Status: domain.StatusPending}
+	runs := []domain.AgentRun{
+		{ID: newID("run"), TaskID: taskID, Role: domain.RoleAnalyst, Name: "分析师", Status: domain.StatusPending, Attempt: 1},
+		{ID: newID("run"), TaskID: taskID, Role: domain.RoleCritic, Name: "挑刺者", Status: domain.StatusPending, Attempt: 1},
+		{ID: newID("run"), TaskID: taskID, Role: domain.RoleSummarizer, Name: "总结者", Status: domain.StatusPending, Attempt: 1},
+	}
+	if err := s.store.CreateTask(task, runs); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.runner.StartTask(taskID)
+	http.Redirect(w, req, "/tasks/"+taskID, http.StatusSeeOther)
+}
+
+func (s *Server) loadTask(id string) (pageData, error) {
+	task, err := s.store.GetTask(id)
+	if err != nil {
+		return pageData{}, err
+	}
+	runs, err := s.store.ListRuns(id)
+	if err != nil {
+		return pageData{}, err
+	}
+	// Stable display order: analyst, critic, summarizer.
+	order := map[string]int{domain.RoleAnalyst: 0, domain.RoleCritic: 1, domain.RoleSummarizer: 2}
+	for i := 0; i < len(runs); i++ {
+		for j := i + 1; j < len(runs); j++ {
+			if order[runs[j].Role] < order[runs[i].Role] {
+				runs[i], runs[j] = runs[j], runs[i]
+			}
+		}
+	}
+	return pageData{Mode: s.mode, Task: task, Runs: runs}, nil
+}
+
+func (s *Server) taskDetail(w http.ResponseWriter, req *http.Request) {
+	data, err := s.loadTask(chi.URLParam(req, "id"))
+	if err != nil {
+		http.NotFound(w, req)
+		return
+	}
+	s.render(w, "detail", data)
+}
+
+func (s *Server) taskFragment(w http.ResponseWriter, req *http.Request) {
+	data, err := s.loadTask(chi.URLParam(req, "id"))
+	if err != nil {
+		http.NotFound(w, req)
+		return
+	}
+	s.render(w, "panel", data)
+}
+
+// taskEvents streams persisted events over SSE. It subscribes before
+// replaying history, then de-duplicates by event ID, so a refresh or
+// reconnect (Last-Event-ID) never loses a state change.
+func (s *Server) taskEvents(w http.ResponseWriter, req *http.Request) {
+	taskID := chi.URLParam(req, "id")
+	if _, err := s.store.GetTask(taskID); err != nil {
+		http.NotFound(w, req)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	var afterID int64
+	if v := req.Header.Get("Last-Event-ID"); v != "" {
+		afterID, _ = strconv.ParseInt(v, 10, 64)
+	}
+	if v := req.URL.Query().Get("after"); v != "" {
+		afterID, _ = strconv.ParseInt(v, 10, 64)
+	}
+
+	live, unsubscribe := s.broker.Subscribe(taskID)
+	defer unsubscribe()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	send := func(e domain.Event) bool {
+		if e.ID <= afterID {
+			return false
+		}
+		afterID = e.ID
+		fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", e.ID, e.Type, e.Payload)
+		flusher.Flush()
+		return e.Type == "task.finished"
+	}
+
+	history, err := s.store.ListEvents(taskID, afterID)
+	if err != nil {
+		return
+	}
+	for _, e := range history {
+		if send(e) {
+			return
+		}
+	}
+	// Already finished before we subscribed and nothing left to replay.
+	if task, err := s.store.GetTask(taskID); err == nil && task.Status.Terminal() {
+		// One more drain in case the finish event landed during replay.
+		if rest, err := s.store.ListEvents(taskID, afterID); err == nil {
+			for _, e := range rest {
+				if send(e) {
+					return
+				}
+			}
+		}
+		return
+	}
+
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+	for {
+		select {
+		case <-req.Context().Done():
+			return
+		case e := <-live:
+			if send(e) {
+				return
+			}
+		case <-heartbeat.C:
+			fmt.Fprint(w, ": heartbeat\n\n")
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) cancelTask(w http.ResponseWriter, req *http.Request) {
+	id := chi.URLParam(req, "id")
+	s.runner.Cancel(id)
+	http.Redirect(w, req, "/tasks/"+id, http.StatusSeeOther)
+}
+
+func (s *Server) retryRun(w http.ResponseWriter, req *http.Request) {
+	taskID, err := s.runner.StartRetry(chi.URLParam(req, "id"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	http.Redirect(w, req, "/tasks/"+taskID, http.StatusSeeOther)
+}
+
+func (s *Server) healthz(w http.ResponseWriter, req *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "mode": s.mode})
+}
+
+func (s *Server) render(w http.ResponseWriter, name string, data pageData) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.tmpl.ExecuteTemplate(w, name, data); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func newID(prefix string) string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return prefix + "_" + hex.EncodeToString(b[:])
+}
+
+func statusLabel(s domain.Status) string {
+	switch s {
+	case domain.StatusPending:
+		return "排队中"
+	case domain.StatusRunning:
+		return "运行中"
+	case domain.StatusSucceeded:
+		return "已完成"
+	case domain.StatusPartial:
+		return "部分完成"
+	case domain.StatusFailed:
+		return "失败"
+	case domain.StatusCanceled:
+		return "已取消"
+	default:
+		return string(s)
+	}
+}
