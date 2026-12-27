@@ -265,6 +265,9 @@ func (r *Runner) executeRun(ctx context.Context, task domain.Task, run domain.Ag
 		Prompt:  task.Prompt,
 		Context: contextText,
 		Attempt: run.Attempt,
+		OnDelta: func(delta string) {
+			r.emit(task.ID, "agent.delta", map[string]any{"run_id": run.ID, "role": run.Role, "delta": delta})
+		},
 	})
 	if err != nil {
 		status := domain.StatusFailed
