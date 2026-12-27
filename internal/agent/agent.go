@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -19,6 +20,10 @@ type Input struct {
 	Prompt  string
 	Context string // prior agents' outputs, for the summarizer
 	Attempt int
+	// OnDelta, when set, receives output text incrementally as it is
+	// produced (token-by-token for LLM, chunked for Mock). The full
+	// text is still returned in Output.
+	OnDelta func(delta string)
 }
 
 type Output struct {
@@ -61,12 +66,12 @@ func (m MockAgent) Run(ctx context.Context, in Input) (Output, error) {
 	case domain.RoleSummarizer:
 		delay = delay * 5 / 4
 	}
-	select {
-	case <-ctx.Done():
-		return Output{}, ctx.Err()
-	case <-time.After(delay):
-	}
 	if in.Attempt <= 1 && strings.Contains(in.Prompt, "[fail-"+in.Role+"]") {
+		select {
+		case <-ctx.Done():
+			return Output{}, ctx.Err()
+		case <-time.After(delay):
+		}
 		return Output{}, fmt.Errorf("mock agent %s simulated failure", in.Role)
 	}
 	var text string
@@ -80,11 +85,45 @@ func (m MockAgent) Run(ctx context.Context, in Input) (Output, error) {
 	default:
 		text = "【Mock】" + in.Prompt
 	}
+	if err := streamText(ctx, text, delay, in.OnDelta); err != nil {
+		return Output{}, err
+	}
 	return Output{
 		Text:             text,
 		PromptTokens:     estimateTokens(in.Prompt + in.Context),
 		CompletionTokens: estimateTokens(text),
 	}, nil
+}
+
+// streamText emits text in small rune chunks spread over delay, so Mock
+// mode demos the same incremental UI as a real streaming LLM.
+func streamText(ctx context.Context, text string, delay time.Duration, onDelta func(string)) error {
+	runes := []rune(text)
+	const chunk = 4
+	chunks := (len(runes) + chunk - 1) / chunk
+	if chunks == 0 {
+		chunks = 1
+	}
+	interval := delay / time.Duration(chunks)
+	for i := 0; i < len(runes); i += chunk {
+		if interval > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(interval):
+			}
+		} else if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		end := i + chunk
+		if end > len(runes) {
+			end = len(runes)
+		}
+		if onDelta != nil {
+			onDelta(string(runes[i:end]))
+		}
+	}
+	return nil
 }
 
 func estimateTokens(s string) int {
@@ -115,7 +154,9 @@ func (a LLMAgent) Run(ctx context.Context, in Input) (Output, error) {
 			{"role": "system", "content": systemPrompt(in.Role)},
 			{"role": "user", "content": user},
 		},
-		"max_tokens": a.MaxTokens,
+		"max_tokens":     a.MaxTokens,
+		"stream":         true,
+		"stream_options": map[string]any{"include_usage": true},
 	})
 	if err != nil {
 		return Output{}, err
@@ -137,35 +178,96 @@ func (a LLMAgent) Run(ctx context.Context, in Input) (Output, error) {
 		return Output{}, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return Output{}, err
-	}
 	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return Output{}, fmt.Errorf("LLM API %s: %s", resp.Status, truncate(string(raw), 300))
 	}
-	var parsed struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-		Usage struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-		} `json:"usage"`
+	// Some OpenAI-compatible providers ignore stream=true and return a
+	// plain JSON body; handle that as a single delta.
+	if !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if err != nil {
+			return Output{}, err
+		}
+		var parsed struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+			Usage struct {
+				PromptTokens     int `json:"prompt_tokens"`
+				CompletionTokens int `json:"completion_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			return Output{}, fmt.Errorf("decode LLM response: %w", err)
+		}
+		if len(parsed.Choices) == 0 || strings.TrimSpace(parsed.Choices[0].Message.Content) == "" {
+			return Output{}, fmt.Errorf("LLM API returned no content")
+		}
+		text := parsed.Choices[0].Message.Content
+		if in.OnDelta != nil {
+			in.OnDelta(text)
+		}
+		return Output{Text: text, PromptTokens: parsed.Usage.PromptTokens, CompletionTokens: parsed.Usage.CompletionTokens}, nil
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return Output{}, fmt.Errorf("decode LLM response: %w", err)
+	return readStream(resp.Body, in.OnDelta)
+}
+
+// readStream consumes OpenAI-compatible SSE chunks:
+// data: {"choices":[{"delta":{"content":"..."}}],"usage":{...}}
+// terminated by data: [DONE]. Deltas are forwarded as they arrive.
+func readStream(body io.Reader, onDelta func(string)) (Output, error) {
+	var text strings.Builder
+	var out Output
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "[DONE]" {
+			break
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+			Usage *struct {
+				PromptTokens     int `json:"prompt_tokens"`
+				CompletionTokens int `json:"completion_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			return Output{}, fmt.Errorf("decode LLM stream chunk: %w", err)
+		}
+		if chunk.Usage != nil {
+			out.PromptTokens = chunk.Usage.PromptTokens
+			out.CompletionTokens = chunk.Usage.CompletionTokens
+		}
+		for _, choice := range chunk.Choices {
+			if choice.Delta.Content == "" {
+				continue
+			}
+			text.WriteString(choice.Delta.Content)
+			if onDelta != nil {
+				onDelta(choice.Delta.Content)
+			}
+		}
 	}
-	if len(parsed.Choices) == 0 || strings.TrimSpace(parsed.Choices[0].Message.Content) == "" {
+	if err := scanner.Err(); err != nil {
+		return Output{}, err
+	}
+	if strings.TrimSpace(text.String()) == "" {
 		return Output{}, fmt.Errorf("LLM API returned no content")
 	}
-	return Output{
-		Text:             parsed.Choices[0].Message.Content,
-		PromptTokens:     parsed.Usage.PromptTokens,
-		CompletionTokens: parsed.Usage.CompletionTokens,
-	}, nil
+	out.Text = text.String()
+	return out, nil
 }
 
 func truncate(s string, max int) string {

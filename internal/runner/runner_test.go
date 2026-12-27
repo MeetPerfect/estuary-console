@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
@@ -53,6 +54,26 @@ func TestRunTaskSucceeds(t *testing.T) {
 	evs, _ := st.ListEvents(taskID, 0)
 	if len(evs) == 0 || evs[len(evs)-1].Type != "task.finished" {
 		t.Fatalf("last event = %+v, want task.finished", evs)
+	}
+	// Streaming: agent.delta payloads per run join to that run's output.
+	streamed := map[string]string{}
+	for _, ev := range evs {
+		if ev.Type != "agent.delta" {
+			continue
+		}
+		var payload struct {
+			RunID string `json:"run_id"`
+			Delta string `json:"delta"`
+		}
+		if err := json.Unmarshal([]byte(ev.Payload), &payload); err != nil {
+			t.Fatal(err)
+		}
+		streamed[payload.RunID] += payload.Delta
+	}
+	for _, run := range runs {
+		if streamed[run.ID] != run.Output {
+			t.Fatalf("run %s streamed %q, want output %q", run.Role, streamed[run.ID], run.Output)
+		}
 	}
 }
 

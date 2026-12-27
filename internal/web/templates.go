@@ -97,7 +97,7 @@ const pageTemplates = `
     </form>
     {{end}}
   </div>
-  {{if .Output}}<div class="output">{{.Output}}</div>{{end}}
+  <div class="output" id="output-{{.ID}}">{{.Output}}</div>
   {{if .Error}}<div class="error">{{.Error}}</div>{{end}}
 </div>
 {{end}}
@@ -119,15 +119,38 @@ const pageTemplates = `
   if (terminal) return;
   var source = new EventSource("/tasks/" + taskID + "/events");
   var timer = null;
+  var streamed = {}; // run_id -> text received via agent.delta
+  function applyStreamed() {
+    Object.keys(streamed).forEach(function (runID) {
+      var el = document.getElementById("output-" + runID);
+      if (el && el.textContent.length < streamed[runID].length) {
+        el.textContent = streamed[runID];
+      }
+    });
+  }
   function refresh() {
     clearTimeout(timer);
     timer = setTimeout(function () {
       fetch("/tasks/" + taskID + "/fragment")
         .then(function (r) { return r.text(); })
-        .then(function (html) { document.getElementById("panel").innerHTML = html; });
+        .then(function (html) {
+          document.getElementById("panel").innerHTML = html;
+          applyStreamed();
+        });
     }, 120);
   }
-  ["task.started","agent.started","agent.succeeded","agent.failed","agent.canceled"].forEach(function (name) {
+  source.addEventListener("agent.delta", function (e) {
+    var data = JSON.parse(e.data);
+    streamed[data.run_id] = (streamed[data.run_id] || "") + data.delta;
+    var el = document.getElementById("output-" + data.run_id);
+    if (el) el.textContent = streamed[data.run_id];
+  });
+  source.addEventListener("agent.started", function (e) {
+    var data = JSON.parse(e.data);
+    delete streamed[data.run_id]; // retry starts from a clean slate
+    refresh();
+  });
+  ["task.started","agent.succeeded","agent.failed","agent.canceled"].forEach(function (name) {
     source.addEventListener(name, refresh);
   });
   source.addEventListener("task.finished", function () { refresh(); source.close(); });

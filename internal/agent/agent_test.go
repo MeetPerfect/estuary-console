@@ -3,37 +3,90 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/MeetPerfect/estuary-console/internal/domain"
 )
 
-func TestLLMAgent(t *testing.T) {
+func TestLLMAgentStreaming(t *testing.T) {
 	var gotAuth, gotModel string
+	var gotStream bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		var body struct {
-			Model string `json:"model"`
+			Model  string `json:"model"`
+			Stream bool   `json:"stream"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		gotModel = body.Model
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"结论如下"}}],"usage":{"prompt_tokens":11,"completion_tokens":7}}`))
+		gotModel, gotStream = body.Model, body.Stream
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		for _, delta := range []string{"结论", "如下"} {
+			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", delta)
+			flusher.Flush()
+		}
+		fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	defer srv.Close()
 
+	var deltas []string
 	ag := LLMAgent{BaseURL: srv.URL + "/v1", APIKey: "test-key", Model: "test-model", MaxTokens: 100}
-	out, err := ag.Run(context.Background(), Input{Role: domain.RoleAnalyst, Prompt: "问题", Attempt: 1})
+	out, err := ag.Run(context.Background(), Input{
+		Role: domain.RoleAnalyst, Prompt: "问题", Attempt: 1,
+		OnDelta: func(d string) { deltas = append(deltas, d) },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if out.Text != "结论如下" || out.PromptTokens != 11 || out.CompletionTokens != 7 {
 		t.Fatalf("output = %+v", out)
 	}
-	if gotAuth != "Bearer test-key" || gotModel != "test-model" {
-		t.Fatalf("auth=%q model=%q", gotAuth, gotModel)
+	if strings.Join(deltas, "") != out.Text || len(deltas) != 2 {
+		t.Fatalf("deltas = %q, want 2 chunks joining to output", deltas)
+	}
+	if gotAuth != "Bearer test-key" || gotModel != "test-model" || !gotStream {
+		t.Fatalf("auth=%q model=%q stream=%v", gotAuth, gotModel, gotStream)
+	}
+}
+
+func TestLLMAgentNonStreamingFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"结论如下"}}],"usage":{"prompt_tokens":11,"completion_tokens":7}}`))
+	}))
+	defer srv.Close()
+
+	var deltas []string
+	ag := LLMAgent{BaseURL: srv.URL + "/v1", APIKey: "test-key", Model: "test-model", MaxTokens: 100}
+	out, err := ag.Run(context.Background(), Input{
+		Role: domain.RoleAnalyst, Prompt: "问题", Attempt: 1,
+		OnDelta: func(d string) { deltas = append(deltas, d) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Text != "结论如下" || strings.Join(deltas, "") != out.Text {
+		t.Fatalf("output = %+v deltas=%q", out, deltas)
+	}
+}
+
+func TestMockAgentStreams(t *testing.T) {
+	var deltas []string
+	ag := MockAgent{}
+	out, err := ag.Run(context.Background(), Input{
+		Role: domain.RoleAnalyst, Prompt: "如何学 Go", Attempt: 1,
+		OnDelta: func(d string) { deltas = append(deltas, d) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deltas) < 2 || strings.Join(deltas, "") != out.Text {
+		t.Fatalf("deltas = %d chunks joining to %q, want output %q", len(deltas), strings.Join(deltas, ""), out.Text)
 	}
 }
 

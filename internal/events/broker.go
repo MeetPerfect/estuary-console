@@ -19,7 +19,8 @@ func NewBroker() *Broker {
 }
 
 func (b *Broker) Subscribe(taskID string) (<-chan domain.Event, func()) {
-	ch := make(chan domain.Event, 64)
+	// Larger buffer: streaming deltas arrive token-by-token.
+	ch := make(chan domain.Event, 1024)
 	b.mu.Lock()
 	if b.subs[taskID] == nil {
 		b.subs[taskID] = make(map[chan domain.Event]struct{})
