@@ -57,6 +57,8 @@ func (s *Server) Handler() http.Handler {
 	r.Get("/tasks/{id}/fragment", s.taskFragment)
 	r.Get("/tasks/{id}/events", s.taskEvents)
 	r.Post("/tasks/{id}/cancel", s.cancelTask)
+	r.Post("/tasks/{id}/clone", s.cloneTask)
+	r.Get("/tasks/{id}/export.md", s.exportTask)
 	r.Post("/agent-runs/{id}/retry", s.retryRun)
 	r.Get("/healthz", s.healthz)
 	return r
@@ -87,6 +89,17 @@ func (s *Server) createTask(w http.ResponseWriter, req *http.Request) {
 		s.render(w, "index", pageData{Mode: s.mode, Tasks: tasks, Error: "问题不能为空，且不超过 8000 字。"})
 		return
 	}
+	taskID, err := s.startNewTask(prompt)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, req, "/tasks/"+taskID, http.StatusSeeOther)
+}
+
+// startNewTask creates a task with the three default agent runs and
+// starts it. Shared by task creation and clone-and-rerun.
+func (s *Server) startNewTask(prompt string) (string, error) {
 	taskID := newID("task")
 	task := domain.Task{ID: taskID, Prompt: prompt, Status: domain.StatusPending}
 	runs := []domain.AgentRun{
@@ -95,11 +108,71 @@ func (s *Server) createTask(w http.ResponseWriter, req *http.Request) {
 		{ID: newID("run"), TaskID: taskID, Role: domain.RoleSummarizer, Name: "总结者", Status: domain.StatusPending, Attempt: 1},
 	}
 	if err := s.store.CreateTask(task, runs); err != nil {
+		return "", err
+	}
+	s.runner.StartTask(taskID)
+	return taskID, nil
+}
+
+// cloneTask reruns an existing task's prompt as a brand-new task.
+func (s *Server) cloneTask(w http.ResponseWriter, req *http.Request) {
+	orig, err := s.store.GetTask(chi.URLParam(req, "id"))
+	if err != nil {
+		http.NotFound(w, req)
+		return
+	}
+	taskID, err := s.startNewTask(orig.Prompt)
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	s.runner.StartTask(taskID)
 	http.Redirect(w, req, "/tasks/"+taskID, http.StatusSeeOther)
+}
+
+// exportTask downloads the task result as a Markdown file.
+func (s *Server) exportTask(w http.ResponseWriter, req *http.Request) {
+	data, err := s.loadTask(chi.URLParam(req, "id"))
+	if err != nil {
+		http.NotFound(w, req)
+		return
+	}
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"estuary-%s.md\"", data.Task.ID))
+	fmt.Fprint(w, renderMarkdown(data))
+}
+
+func renderMarkdown(data pageData) string {
+	var b strings.Builder
+	t := data.Task
+	fmt.Fprintf(&b, "# Estuary Console 任务结果\n\n")
+	fmt.Fprintf(&b, "- 任务 ID：%s\n", t.ID)
+	fmt.Fprintf(&b, "- 状态：%s（%s）\n", statusLabel(t.Status), t.Status)
+	fmt.Fprintf(&b, "- 创建时间：%s\n", t.CreatedAt.Local().Format("2006-01-02 15:04:05"))
+	if t.FinishedAt != nil {
+		fmt.Fprintf(&b, "- 完成时间：%s\n", t.FinishedAt.Local().Format("2006-01-02 15:04:05"))
+	}
+	fmt.Fprintf(&b, "\n## 问题\n\n%s\n", t.Prompt)
+	if t.Error != "" {
+		fmt.Fprintf(&b, "\n## 任务错误\n\n%s\n", t.Error)
+	}
+	if t.FinalOutput != "" {
+		fmt.Fprintf(&b, "\n## 最终结论\n\n%s\n", t.FinalOutput)
+	}
+	for _, run := range data.Runs {
+		fmt.Fprintf(&b, "\n## %s\n\n", run.Name)
+		fmt.Fprintf(&b, "- 状态：%s（%s）\n", statusLabel(run.Status), run.Status)
+		fmt.Fprintf(&b, "- 尝试次数：第 %d 次\n", run.Attempt)
+		if run.PromptTokens > 0 || run.CompletionTokens > 0 {
+			fmt.Fprintf(&b, "- Token 用量：%d + %d\n", run.PromptTokens, run.CompletionTokens)
+		}
+		if run.Error != "" {
+			fmt.Fprintf(&b, "\n### 错误\n\n%s\n", run.Error)
+		}
+		if run.Output != "" {
+			fmt.Fprintf(&b, "\n### 输出\n\n%s\n", run.Output)
+		}
+	}
+	return b.String()
 }
 
 func (s *Server) loadTask(id string) (pageData, error) {

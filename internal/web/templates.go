@@ -29,7 +29,7 @@ const pageTemplates = `
   .task-link { display:block; color:var(--text); }
   .task-link:hover .card { border-color:var(--info); }
   form.inline { display:inline; }
-  form.inline button { margin-top:0; padding:5px 12px; font-size:13px; }
+  form.inline button, .row a button { margin-top:0; padding:5px 12px; font-size:13px; }
 </style>
 {{end}}
 
@@ -73,11 +73,17 @@ const pageTemplates = `
     <span class="badge {{.Task.Status}}">{{statusLabel .Task.Status}}</span>
   </div>
   <div class="muted" style="margin-top:8px">创建于 {{timeFmt .Task.CreatedAt}} · 模式：{{.Mode}}</div>
-  {{if eq .Task.Status "running"}}
-  <form method="post" action="/tasks/{{.Task.ID}}/cancel">
-    <button class="danger" type="submit">取消任务</button>
-  </form>
-  {{end}}
+  <div class="row" style="margin-top:12px">
+    {{if eq .Task.Status "running"}}
+    <form class="inline" method="post" action="/tasks/{{.Task.ID}}/cancel">
+      <button class="danger" type="submit">取消任务</button>
+    </form>
+    {{end}}
+    <form class="inline" method="post" action="/tasks/{{.Task.ID}}/clone">
+      <button class="secondary" type="submit">克隆重跑</button>
+    </form>
+    <a href="/tasks/{{.Task.ID}}/export.md"><button class="secondary" type="button">导出 Markdown</button></a>
+  </div>
   {{if .Task.Error}}<div class="error">{{.Task.Error}}</div>{{end}}
   {{if .Task.FinalOutput}}
   <h2>最终结论</h2>
