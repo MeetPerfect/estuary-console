@@ -13,16 +13,23 @@ import (
 )
 
 func TestLLMAgentStreaming(t *testing.T) {
-	var gotAuth, gotModel string
+	var gotAuth, gotModel, gotSystem string
 	var gotStream bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		var body struct {
-			Model  string `json:"model"`
-			Stream bool   `json:"stream"`
+			Model    string `json:"model"`
+			Stream   bool   `json:"stream"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		gotModel, gotStream = body.Model, body.Stream
+		if len(body.Messages) > 0 {
+			gotSystem = body.Messages[0].Content
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher := w.(http.Flusher)
 		for _, delta := range []string{"结论", "如下"} {
@@ -37,7 +44,7 @@ func TestLLMAgentStreaming(t *testing.T) {
 	var deltas []string
 	ag := LLMAgent{BaseURL: srv.URL + "/v1", APIKey: "test-key", Model: "test-model", MaxTokens: 100}
 	out, err := ag.Run(context.Background(), Input{
-		Role: domain.RoleAnalyst, Prompt: "问题", Attempt: 1,
+		Role: domain.RoleAnalyst, Instructions: "自定义角色指令", Prompt: "问题", Attempt: 1,
 		OnDelta: func(d string) { deltas = append(deltas, d) },
 	})
 	if err != nil {
@@ -49,8 +56,8 @@ func TestLLMAgentStreaming(t *testing.T) {
 	if strings.Join(deltas, "") != out.Text || len(deltas) != 2 {
 		t.Fatalf("deltas = %q, want 2 chunks joining to output", deltas)
 	}
-	if gotAuth != "Bearer test-key" || gotModel != "test-model" || !gotStream {
-		t.Fatalf("auth=%q model=%q stream=%v", gotAuth, gotModel, gotStream)
+	if gotAuth != "Bearer test-key" || gotModel != "test-model" || !gotStream || gotSystem != "自定义角色指令" {
+		t.Fatalf("auth=%q model=%q stream=%v system=%q", gotAuth, gotModel, gotStream, gotSystem)
 	}
 }
 

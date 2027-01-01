@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -82,14 +83,22 @@ func (s *Server) index(w http.ResponseWriter, req *http.Request) {
 }
 
 func (s *Server) createTask(w http.ResponseWriter, req *http.Request) {
-	prompt := strings.TrimSpace(req.FormValue("prompt"))
-	if prompt == "" || utf8.RuneCountInString(prompt) > 8000 {
-		tasks, _ := s.store.ListTasks(50)
-		w.WriteHeader(http.StatusBadRequest)
-		s.render(w, "index", pageData{Mode: s.mode, Tasks: tasks, Error: "问题不能为空，且不超过 8000 字。"})
+	req.Body = http.MaxBytesReader(w, req.Body, 64*1024)
+	if err := req.ParseForm(); err != nil {
+		s.renderCreateError(w, "表单过大或格式无效。")
 		return
 	}
-	taskID, err := s.startNewTask(prompt)
+	prompt := strings.TrimSpace(req.Form.Get("prompt"))
+	if prompt == "" || utf8.RuneCountInString(prompt) > 8000 {
+		s.renderCreateError(w, "问题不能为空，且不超过 8000 字。")
+		return
+	}
+	agentRoles, err := parseAgentRoles(req.Form.Get("agent_roles"))
+	if err != nil {
+		s.renderCreateError(w, err.Error())
+		return
+	}
+	taskID, err := s.startNewTask(prompt, agentRoles)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -97,16 +106,92 @@ func (s *Server) createTask(w http.ResponseWriter, req *http.Request) {
 	http.Redirect(w, req, "/tasks/"+taskID, http.StatusSeeOther)
 }
 
-// startNewTask creates a task with the three default agent runs and
-// starts it. Shared by task creation and clone-and-rerun.
-func (s *Server) startNewTask(prompt string) (string, error) {
-	taskID := newID("task")
-	task := domain.Task{ID: taskID, Prompt: prompt, Status: domain.StatusPending}
-	runs := []domain.AgentRun{
-		{ID: newID("run"), TaskID: taskID, Role: domain.RoleAnalyst, Name: "分析师", Status: domain.StatusPending, Attempt: 1},
-		{ID: newID("run"), TaskID: taskID, Role: domain.RoleCritic, Name: "挑刺者", Status: domain.StatusPending, Attempt: 1},
-		{ID: newID("run"), TaskID: taskID, Role: domain.RoleSummarizer, Name: "总结者", Status: domain.StatusPending, Attempt: 1},
+func (s *Server) renderCreateError(w http.ResponseWriter, message string) {
+	tasks, err := s.store.ListTasks(50)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
+	w.WriteHeader(http.StatusBadRequest)
+	s.render(w, "index", pageData{Mode: s.mode, Tasks: tasks, Error: message})
+}
+
+func parseAgentRoles(raw string) ([]domain.AgentRole, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	lines := strings.Split(raw, "\n")
+	var roles []domain.AgentRole
+	totalAgents := 0
+	names := make(map[string]struct{})
+	for lineNo, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "|")
+		if len(parts) != 3 {
+			return nil, fmt.Errorf("第 %d 行格式无效，请使用“名称|角色指令|数量”。", lineNo+1)
+		}
+		name := strings.TrimSpace(parts[0])
+		instructions := strings.TrimSpace(parts[1])
+		countText := strings.TrimSpace(parts[2])
+		if name == "" || utf8.RuneCountInString(name) > 40 {
+			return nil, fmt.Errorf("第 %d 行的角色名称不能为空，且不超过 40 字。", lineNo+1)
+		}
+		if instructions == "" || utf8.RuneCountInString(instructions) > 500 {
+			return nil, fmt.Errorf("第 %d 行的角色指令不能为空，且不超过 500 字。", lineNo+1)
+		}
+		if _, exists := names[strings.ToLower(name)]; exists {
+			return nil, fmt.Errorf("角色名称“%s”重复。", name)
+		}
+		count, err := strconv.Atoi(countText)
+		if err != nil || count < 1 || count > 5 {
+			return nil, fmt.Errorf("第 %d 行的数量必须是 1 到 5 的整数。", lineNo+1)
+		}
+		if len(roles) == 5 {
+			return nil, fmt.Errorf("最多配置 5 种自定义角色。")
+		}
+		totalAgents += count
+		if totalAgents > 10 {
+			return nil, fmt.Errorf("自定义 Agent 总数不能超过 10。")
+		}
+		names[strings.ToLower(name)] = struct{}{}
+		roles = append(roles, domain.AgentRole{Name: name, Instructions: instructions, Count: count})
+	}
+	if len(roles) == 0 {
+		return nil, nil
+	}
+	return roles, nil
+}
+
+// startNewTask creates either the three legacy runs or the configured roles,
+// always followed by one summarizer. Clone-and-rerun uses the same path.
+func (s *Server) startNewTask(prompt string, agentRoles []domain.AgentRole) (string, error) {
+	taskID := newID("task")
+	task := domain.Task{ID: taskID, Prompt: prompt, AgentRoles: agentRoles, Status: domain.StatusPending}
+	runs := make([]domain.AgentRun, 0)
+	if len(agentRoles) == 0 {
+		runs = append(runs,
+			domain.AgentRun{ID: newID("run"), TaskID: taskID, Role: domain.RoleAnalyst, Name: "分析师", Status: domain.StatusPending, Attempt: 1},
+			domain.AgentRun{ID: newID("run"), TaskID: taskID, Role: domain.RoleCritic, Name: "挑刺者", Status: domain.StatusPending, Attempt: 1},
+		)
+	} else {
+		for i, role := range agentRoles {
+			for n := 1; n <= role.Count; n++ {
+				name := role.Name
+				if role.Count > 1 {
+					name = fmt.Sprintf("%s %d", name, n)
+				}
+				runs = append(runs, domain.AgentRun{
+					ID: newID("run"), TaskID: taskID, Role: fmt.Sprintf("custom_%d", i),
+					Name: name, Instructions: role.Instructions, Status: domain.StatusPending, Attempt: 1,
+				})
+			}
+		}
+	}
+	runs = append(runs, domain.AgentRun{ID: newID("run"), TaskID: taskID, Role: domain.RoleSummarizer, Name: "总结者", Status: domain.StatusPending, Attempt: 1})
 	if err := s.store.CreateTask(task, runs); err != nil {
 		return "", err
 	}
@@ -121,7 +206,7 @@ func (s *Server) cloneTask(w http.ResponseWriter, req *http.Request) {
 		http.NotFound(w, req)
 		return
 	}
-	taskID, err := s.startNewTask(orig.Prompt)
+	taskID, err := s.startNewTask(orig.Prompt, orig.AgentRoles)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -184,15 +269,28 @@ func (s *Server) loadTask(id string) (pageData, error) {
 	if err != nil {
 		return pageData{}, err
 	}
-	// Stable display order: analyst, critic, summarizer.
-	order := map[string]int{domain.RoleAnalyst: 0, domain.RoleCritic: 1, domain.RoleSummarizer: 2}
-	for i := 0; i < len(runs); i++ {
-		for j := i + 1; j < len(runs); j++ {
-			if order[runs[j].Role] < order[runs[i].Role] {
-				runs[i], runs[j] = runs[j], runs[i]
-			}
+	// Keep the familiar default order and make custom role ordering stable.
+	rank := func(role string) int {
+		switch role {
+		case domain.RoleAnalyst:
+			return 0
+		case domain.RoleCritic:
+			return 1
+		case domain.RoleSummarizer:
+			return 3
+		default:
+			return 2
 		}
 	}
+	sort.SliceStable(runs, func(i, j int) bool {
+		if rank(runs[i].Role) != rank(runs[j].Role) {
+			return rank(runs[i].Role) < rank(runs[j].Role)
+		}
+		if runs[i].Role != runs[j].Role {
+			return runs[i].Role < runs[j].Role
+		}
+		return runs[i].Name < runs[j].Name
+	})
 	return pageData{Mode: s.mode, Task: task, Runs: runs}, nil
 }
 

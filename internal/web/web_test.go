@@ -82,6 +82,147 @@ func TestCreateTaskFlowAndSSE(t *testing.T) {
 	if !strings.Contains(string(body), "克隆重跑") || !strings.Contains(string(body), "/export.md") {
 		t.Fatalf("detail page missing clone/export actions")
 	}
+	runs, err := st.ListRuns(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 3 || runs[0].Role != domain.RoleAnalyst || runs[1].Role != domain.RoleCritic {
+		t.Fatalf("default runs = %+v, want analyst, critic and summarizer", runs)
+	}
+}
+
+func TestCustomAgentRolesAndClone(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	broker := events.NewBroker()
+	rn := runner.New(st, agent.MockAgent{Delay: 10 * time.Millisecond}, broker, 30*time.Second, 3)
+	srv := httptest.NewServer(New(st, rn, broker, "Mock").Handler())
+	defer srv.Close()
+	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+
+	form := url.Values{
+		"prompt":      {"设计一个新产品"},
+		"agent_roles": {"产品经理|分析用户需求|2\n风险审查员|识别主要风险|1"},
+	}
+	resp, err := client.PostForm(srv.URL+"/tasks", form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	location := resp.Header.Get("Location")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("create custom task: status %d", resp.StatusCode)
+	}
+	taskID := strings.TrimPrefix(location, "/tasks/")
+	task, err := st.GetTask(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(task.AgentRoles) != 2 || task.AgentRoles[0].Count != 2 || task.AgentRoles[1].Instructions != "识别主要风险" {
+		t.Fatalf("persisted task roles = %+v", task.AgentRoles)
+	}
+	runs, err := st.ListRuns(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 4 {
+		t.Fatalf("custom task has %d runs, want three custom runs and one summarizer", len(runs))
+	}
+	customCount := 0
+	for _, run := range runs {
+		if run.Role != domain.RoleSummarizer {
+			customCount++
+			if run.Instructions == "" {
+				t.Fatalf("custom run %s lost its instructions", run.ID)
+			}
+		}
+	}
+	if customCount != 3 {
+		t.Fatalf("custom run count = %d, want 3", customCount)
+	}
+
+	resp, err = client.Post(srv.URL+location+"/clone", "application/x-www-form-urlencoded", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloneLocation := resp.Header.Get("Location")
+	resp.Body.Close()
+	cloned, err := st.GetTask(strings.TrimPrefix(cloneLocation, "/tasks/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cloned.AgentRoles) != len(task.AgentRoles) ||
+		cloned.AgentRoles[0] != task.AgentRoles[0] || cloned.AgentRoles[1] != task.AgentRoles[1] {
+		t.Fatalf("cloned roles = %+v, want %+v", cloned.AgentRoles, task.AgentRoles)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		original, originalErr := st.GetTask(taskID)
+		cloned, cloneErr := st.GetTask(cloned.ID)
+		if originalErr == nil && cloneErr == nil && original.Status.Terminal() && cloned.Status.Terminal() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("custom tasks did not finish in time (original=%s, clone=%s)", original.Status, cloned.Status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestCreateTaskRejectsInvalidAgentRoles(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	broker := events.NewBroker()
+	rn := runner.New(st, agent.MockAgent{Delay: time.Millisecond}, broker, 30*time.Second, 3)
+	srv := httptest.NewServer(New(st, rn, broker, "Mock").Handler())
+	defer srv.Close()
+
+	resp, err := http.PostForm(srv.URL+"/tasks", url.Values{
+		"prompt":      {"有效问题"},
+		"agent_roles": {"角色|角色指令|0"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid role config status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestParseAgentRolesValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    int
+		wantErr bool
+	}{
+		{name: "default", raw: "", want: 0},
+		{name: "valid", raw: "顾问|给出行动建议|2\n审查员|检查主要风险|1", want: 2},
+		{name: "invalid count", raw: "顾问|给出建议|0", wantErr: true},
+		{name: "duplicate names", raw: "顾问|给出建议|1\n顾问|再给建议|1", wantErr: true},
+		{name: "too many roles", raw: "a|x|1\nb|x|1\nc|x|1\nd|x|1\ne|x|1\nf|x|1", wantErr: true},
+		{name: "too many agents", raw: "a|x|5\nb|x|5\nc|x|1", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			roles, err := parseAgentRoles(tt.raw)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("parseAgentRoles(%q) error = %v, wantErr %v", tt.raw, err, tt.wantErr)
+			}
+			if err == nil && len(roles) != tt.want {
+				t.Fatalf("parsed %d roles, want %d", len(roles), tt.want)
+			}
+		})
+	}
 }
 
 func TestCloneAndExport(t *testing.T) {

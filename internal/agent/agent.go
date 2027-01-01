@@ -16,10 +16,12 @@ import (
 )
 
 type Input struct {
-	Role    string
-	Prompt  string
-	Context string // prior agents' outputs, for the summarizer
-	Attempt int
+	Role         string
+	Name         string
+	Instructions string
+	Prompt       string
+	Context      string // prior agents' outputs, for the summarizer
+	Attempt      int
 	// OnDelta, when set, receives output text incrementally as it is
 	// produced (token-by-token for LLM, chunked for Mock). The full
 	// text is still returned in Output.
@@ -81,9 +83,13 @@ func (m MockAgent) Run(ctx context.Context, in Input) (Output, error) {
 	case domain.RoleCritic:
 		text = fmt.Sprintf("【挑刺者 · Mock】针对「%s」，先泼三盆冷水：\n1. 范围容易膨胀，第一版必须砍到只剩核心路径。\n2. 外部依赖（接口、额度、网络）是最常见的翻车点，要有降级方案。\n3. 没有测试和日志，出了问题只能靠猜。", in.Prompt)
 	case domain.RoleSummarizer:
-		text = "【总结者 · Mock】综合两边意见，最终建议：先用最小范围跑通核心路径，把外部依赖做成可替换的接口并准备降级；每一步配验收标准和测试，风险点提前写进清单而不是事后补救。\n\n—— 以下为两位 Agent 的原始意见 ——\n" + in.Context
+		text = "【总结者 · Mock】综合各 Agent 的意见，最终建议：先用最小范围跑通核心路径，把外部依赖做成可替换的接口并准备降级；每一步配验收标准和测试，风险点提前写进清单而不是事后补救。\n\n—— 以下为 Agent 原始意见 ——\n" + in.Context
 	default:
-		text = "【Mock】" + in.Prompt
+		name := in.Name
+		if name == "" {
+			name = "自定义 Agent"
+		}
+		text = fmt.Sprintf("【%s · Mock】针对「%s」：\n角色要求：%s\n请基于该要求给出清晰、可执行的意见。", name, in.Prompt, in.Instructions)
 	}
 	if err := streamText(ctx, text, delay, in.OnDelta); err != nil {
 		return Output{}, err
@@ -148,10 +154,14 @@ func (a LLMAgent) Run(ctx context.Context, in Input) (Output, error) {
 	if in.Context != "" {
 		user = "原始问题：" + in.Prompt + "\n\n其他 Agent 的意见：\n" + in.Context
 	}
+	system := in.Instructions
+	if system == "" {
+		system = systemPrompt(in.Role)
+	}
 	body, err := json.Marshal(map[string]any{
 		"model": a.Model,
 		"messages": []map[string]string{
-			{"role": "system", "content": systemPrompt(in.Role)},
+			{"role": "system", "content": system},
 			{"role": "user", "content": user},
 		},
 		"max_tokens":     a.MaxTokens,

@@ -75,7 +75,7 @@ internal/web/        Chi 路由、页面模板、SSE 接口
 ## 接口
 
 ```text
-POST /tasks                    创建并启动任务（表单 prompt）
+POST /tasks                    创建并启动任务（表单 prompt；可选 agent_roles）
 GET  /tasks/{id}               任务详情页
 GET  /tasks/{id}/events        SSE 实时进度（支持 Last-Event-ID 补齐）
 POST /tasks/{id}/cancel        取消任务
@@ -84,6 +84,20 @@ GET  /tasks/{id}/export.md     导出任务结果为 Markdown 文件
 POST /agent-runs/{id}/retry    重试单个失败/取消的 Agent
 GET  /healthz                  健康检查
 ```
+
+创建任务时可选配置自定义 Agent。表单字段 `agent_roles` 每行使用
+`名称|角色指令|数量` 格式，例如：
+
+```text
+产品经理|分析用户需求和产品价值|2
+风险审查员|识别方案中的主要风险并提出缓解措施|1
+```
+
+最多配置 5 种角色，每种数量为 1–5，Agent 总数最多 10；名称最多 40 字，
+角色指令最多 500 字，竖线不能出现在字段值中。自定义 Agent 并行执行，
+总结者汇总它们的输出。配置保存在任务记录中，克隆时沿用原配置，单个失败
+Agent 仍可重试。留空时行为与旧版本一致：分析师、挑刺者并行执行后由总结者汇总。
+已有数据库会在启动时自动补充配置列；旧任务继续使用既有 Agent 运行记录。
 
 ## 测试与部署
 
@@ -96,7 +110,7 @@ docker run -p 8080:8080 -v estuary-data:/data estuary-console
 ## 路线图
 
 - [x] LLM 流式输出（逐字推送到页面）
-- [ ] 自定义 Agent 角色与数量
+- [x] 自定义 Agent 角色与数量
 - [x] 任务克隆重跑、结果导出 Markdown
 - [ ] 部署到公网时的访问密码
 - [ ] 多轮辩论模式（分析师 ↔ 挑刺者互驳后再总结）

@@ -45,6 +45,9 @@ const pageTemplates = `
   <div class="card">
     <form method="post" action="/tasks">
       <textarea name="prompt" placeholder="输入一个问题或任务，例如：帮我规划一个 Go 学习路线，三个月能独立做 Web 项目" required></textarea>
+      <h2>自定义 Agent（可选）</h2>
+      <textarea name="agent_roles" placeholder="产品经理|分析用户需求和产品价值|2&#10;风险审查员|重点识别方案中的风险并提出缓解措施|1" style="min-height:84px"></textarea>
+      <div class="muted">每行填写“名称|角色指令|数量”；最多 5 种角色、每种 1–5 个、总数不超过 10。留空时使用默认分析师、挑刺者和总结者。角色指令中不能包含竖线。</div>
       {{if .Error}}<div class="error">{{.Error}}</div>{{end}}
       <button type="submit">启动任务</button>
       <span class="muted">小技巧：在问题里加 [fail-critic] 可以演示单个 Agent 失败与重试</span>

@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -42,6 +43,7 @@ func (s *Store) migrate() error {
 CREATE TABLE IF NOT EXISTS tasks (
 	id TEXT PRIMARY KEY,
 	prompt TEXT NOT NULL,
+	agent_roles TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL,
 	final_output TEXT NOT NULL DEFAULT '',
 	error TEXT NOT NULL DEFAULT '',
@@ -55,6 +57,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
 	task_id TEXT NOT NULL REFERENCES tasks(id),
 	role TEXT NOT NULL,
 	name TEXT NOT NULL,
+	instructions TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL,
 	attempt INTEGER NOT NULL DEFAULT 1,
 	output TEXT NOT NULL DEFAULT '',
@@ -75,6 +78,44 @@ CREATE TABLE IF NOT EXISTS events (
 	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id, id);`)
+	if err != nil {
+		return err
+	}
+	if err := s.ensureColumn("tasks", "agent_roles", `ALTER TABLE tasks ADD COLUMN agent_roles TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	return s.ensureColumn("agent_runs", "instructions", `ALTER TABLE agent_runs ADD COLUMN instructions TEXT NOT NULL DEFAULT ''`)
+}
+
+func (s *Store) ensureColumn(table, column, alter string) error {
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, dataType string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &dataType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == column {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if found {
+		return nil
+	}
+	_, err = s.db.Exec(alter)
 	return err
 }
 
@@ -98,28 +139,37 @@ func (s *Store) CreateTask(task domain.Task, runs []domain.AgentRun) error {
 	}
 	defer tx.Rollback()
 	now := ts(time.Now())
-	if _, err := tx.Exec(`INSERT INTO tasks(id,prompt,status,created_at,updated_at) VALUES(?,?,?,?,?)`,
-		task.ID, task.Prompt, task.Status, now, now); err != nil {
+	roles, err := json.Marshal(task.AgentRoles)
+	if err != nil {
+		return fmt.Errorf("encode task agent roles: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO tasks(id,prompt,agent_roles,status,created_at,updated_at) VALUES(?,?,?,?,?,?)`,
+		task.ID, task.Prompt, string(roles), task.Status, now, now); err != nil {
 		return err
 	}
 	for _, r := range runs {
-		if _, err := tx.Exec(`INSERT INTO agent_runs(id,task_id,role,name,status,attempt,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
-			r.ID, r.TaskID, r.Role, r.Name, r.Status, r.Attempt, now, now); err != nil {
+		if _, err := tx.Exec(`INSERT INTO agent_runs(id,task_id,role,name,instructions,status,attempt,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+			r.ID, r.TaskID, r.Role, r.Name, r.Instructions, r.Status, r.Attempt, now, now); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-const taskCols = `id,prompt,status,final_output,error,created_at,updated_at,started_at,finished_at`
+const taskCols = `id,prompt,agent_roles,status,final_output,error,created_at,updated_at,started_at,finished_at`
 
 func scanTask(row interface{ Scan(...any) error }) (domain.Task, error) {
 	var t domain.Task
-	var status, created, updated string
+	var status, created, updated, roles string
 	var started, finished sql.NullString
-	err := row.Scan(&t.ID, &t.Prompt, &status, &t.FinalOutput, &t.Error, &created, &updated, &started, &finished)
+	err := row.Scan(&t.ID, &t.Prompt, &roles, &status, &t.FinalOutput, &t.Error, &created, &updated, &started, &finished)
 	if err != nil {
 		return t, err
+	}
+	if roles != "" {
+		if err := json.Unmarshal([]byte(roles), &t.AgentRoles); err != nil {
+			return t, fmt.Errorf("decode task agent roles: %w", err)
+		}
 	}
 	t.Status = domain.Status(status)
 	t.CreatedAt = *parseTS(sql.NullString{String: created, Valid: true})
@@ -164,13 +214,13 @@ func (s *Store) FinishTask(id string, status domain.Status, finalOutput, errMsg 
 	return err
 }
 
-const runCols = `id,task_id,role,name,status,attempt,output,error,prompt_tokens,completion_tokens,created_at,updated_at,started_at,finished_at`
+const runCols = `id,task_id,role,name,instructions,status,attempt,output,error,prompt_tokens,completion_tokens,created_at,updated_at,started_at,finished_at`
 
 func scanRun(row interface{ Scan(...any) error }) (domain.AgentRun, error) {
 	var r domain.AgentRun
 	var status, created, updated string
 	var started, finished sql.NullString
-	err := row.Scan(&r.ID, &r.TaskID, &r.Role, &r.Name, &status, &r.Attempt, &r.Output, &r.Error,
+	err := row.Scan(&r.ID, &r.TaskID, &r.Role, &r.Name, &r.Instructions, &status, &r.Attempt, &r.Output, &r.Error,
 		&r.PromptTokens, &r.CompletionTokens, &created, &updated, &started, &finished)
 	if err != nil {
 		return r, err
