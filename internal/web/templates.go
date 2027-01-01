@@ -39,11 +39,14 @@ const pageTemplates = `
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Estuary Console · Agent 任务运行台</title>{{template "style"}}</head>
 <body><main>
-  <h1>🌿 Estuary Console</h1>
+  <div class="row"><h1 class="grow">🌿 Estuary Console</h1>
+    {{if .CSRF}}<form class="inline" method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="secondary" type="submit">退出登录</button></form>{{end}}
+  </div>
   <div class="sub">Agent 任务运行台 · 分析师与挑刺者并行，总结者收口 · 当前模式：{{.Mode}}</div>
 
   <div class="card">
     <form method="post" action="/tasks">
+      {{if .CSRF}}<input type="hidden" name="csrf" value="{{.CSRF}}">{{end}}
       <textarea name="prompt" placeholder="输入一个问题或任务，例如：帮我规划一个 Go 学习路线，三个月能独立做 Web 项目" required></textarea>
       <h2>自定义 Agent（可选）</h2>
       <textarea name="agent_roles" placeholder="产品经理|分析用户需求和产品价值|2&#10;风险审查员|重点识别方案中的风险并提出缓解措施|1" style="min-height:84px"></textarea>
@@ -79,10 +82,12 @@ const pageTemplates = `
   <div class="row" style="margin-top:12px">
     {{if eq .Task.Status "running"}}
     <form class="inline" method="post" action="/tasks/{{.Task.ID}}/cancel">
+      {{if .CSRF}}<input type="hidden" name="csrf" value="{{.CSRF}}">{{end}}
       <button class="danger" type="submit">取消任务</button>
     </form>
     {{end}}
     <form class="inline" method="post" action="/tasks/{{.Task.ID}}/clone">
+      {{if .CSRF}}<input type="hidden" name="csrf" value="{{.CSRF}}">{{end}}
       <button class="secondary" type="submit">克隆重跑</button>
     </form>
     <a href="/tasks/{{.Task.ID}}/export.md"><button class="secondary" type="button">导出 Markdown</button></a>
@@ -102,6 +107,7 @@ const pageTemplates = `
     <span class="badge {{.Status}}">{{statusLabel .Status}}</span>
     {{if or (eq .Status "failed") (eq .Status "canceled")}}
     <form class="inline" method="post" action="/agent-runs/{{.ID}}/retry">
+      {{if $.CSRF}}<input type="hidden" name="csrf" value="{{$.CSRF}}">{{end}}
       <button class="secondary" type="submit">重试</button>
     </form>
     {{end}}
@@ -118,7 +124,9 @@ const pageTemplates = `
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>任务详情 · Estuary Console</title>{{template "style"}}</head>
 <body><main>
-  <p><a href="/">← 返回任务列表</a></p>
+  <div class="row"><p class="grow"><a href="/">← 返回任务列表</a></p>
+    {{if .CSRF}}<form class="inline" method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="secondary" type="submit">退出登录</button></form>{{end}}
+  </div>
   <div id="panel">{{template "panel" .}}</div>
 </main>
 <script>
@@ -166,5 +174,25 @@ const pageTemplates = `
 })();
 </script>
 </body></html>
+{{end}}
+
+{{define "login"}}
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · Estuary Console</title>{{template "style"}}</head>
+<body><main>
+  <h1>🌿 Estuary Console</h1>
+  <div class="card">
+    <h2>访问密码</h2>
+    <form method="post" action="/login">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <input type="password" name="password" autocomplete="current-password" required autofocus
+        style="width:100%;background:#0d1117;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:12px;font-size:15px">
+      {{if .Error}}<div class="error">{{.Error}}</div>{{end}}
+      <button type="submit">登录</button>
+    </form>
+  </div>
+</main></body></html>
 {{end}}
 `

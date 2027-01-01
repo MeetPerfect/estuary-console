@@ -26,10 +26,16 @@ type Server struct {
 	runner *runner.Runner
 	broker *events.Broker
 	mode   string
+	auth   *accessAuth
 	tmpl   *template.Template
 }
 
-func New(s *store.Store, r *runner.Runner, b *events.Broker, mode string) *Server {
+type AuthConfig struct {
+	Password        string
+	TrustProxyHTTPS bool
+}
+
+func New(s *store.Store, r *runner.Runner, b *events.Broker, mode string, authConfigs ...AuthConfig) *Server {
 	tmpl := template.Must(template.New("").Funcs(template.FuncMap{
 		"statusLabel": statusLabel,
 		"timeFmt":     func(t time.Time) string { return t.Local().Format("01-02 15:04:05") },
@@ -46,12 +52,30 @@ func New(s *store.Store, r *runner.Runner, b *events.Broker, mode string) *Serve
 			return string([]rune(s)[:n]) + "…"
 		},
 	}).Parse(pageTemplates))
-	return &Server{store: s, runner: r, broker: b, mode: mode, tmpl: tmpl}
+	srv := &Server{store: s, runner: r, broker: b, mode: mode, tmpl: tmpl}
+	if len(authConfigs) > 0 && authConfigs[0].Password != "" {
+		srv.auth = newAccessAuth(authConfigs[0].Password, authConfigs[0].TrustProxyHTTPS)
+	}
+	return srv
 }
 
 func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
+	if s.auth != nil {
+		r.Get("/login", s.loginPage)
+		r.Post("/login", s.login)
+		r.Group(func(protected chi.Router) {
+			protected.Use(s.auth.middleware)
+			s.registerRoutes(protected)
+		})
+		return r
+	}
+	s.registerRoutes(r)
+	return r
+}
+
+func (s *Server) registerRoutes(r chi.Router) {
 	r.Get("/", s.index)
 	r.Post("/tasks", s.createTask)
 	r.Get("/tasks/{id}", s.taskDetail)
@@ -61,8 +85,10 @@ func (s *Server) Handler() http.Handler {
 	r.Post("/tasks/{id}/clone", s.cloneTask)
 	r.Get("/tasks/{id}/export.md", s.exportTask)
 	r.Post("/agent-runs/{id}/retry", s.retryRun)
+	if s.auth != nil {
+		r.Post("/logout", s.logout)
+	}
 	r.Get("/healthz", s.healthz)
-	return r
 }
 
 type pageData struct {
@@ -71,6 +97,7 @@ type pageData struct {
 	Task  domain.Task
 	Runs  []domain.AgentRun
 	Error string
+	CSRF  string
 }
 
 func (s *Server) index(w http.ResponseWriter, req *http.Request) {
@@ -79,23 +106,23 @@ func (s *Server) index(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	s.render(w, "index", pageData{Mode: s.mode, Tasks: tasks})
+	s.render(w, "index", pageData{Mode: s.mode, Tasks: tasks, CSRF: csrfFromRequest(req)})
 }
 
 func (s *Server) createTask(w http.ResponseWriter, req *http.Request) {
 	req.Body = http.MaxBytesReader(w, req.Body, 64*1024)
 	if err := req.ParseForm(); err != nil {
-		s.renderCreateError(w, "表单过大或格式无效。")
+		s.renderCreateError(w, req, "表单过大或格式无效。")
 		return
 	}
 	prompt := strings.TrimSpace(req.Form.Get("prompt"))
 	if prompt == "" || utf8.RuneCountInString(prompt) > 8000 {
-		s.renderCreateError(w, "问题不能为空，且不超过 8000 字。")
+		s.renderCreateError(w, req, "问题不能为空，且不超过 8000 字。")
 		return
 	}
 	agentRoles, err := parseAgentRoles(req.Form.Get("agent_roles"))
 	if err != nil {
-		s.renderCreateError(w, err.Error())
+		s.renderCreateError(w, req, err.Error())
 		return
 	}
 	taskID, err := s.startNewTask(prompt, agentRoles)
@@ -106,14 +133,14 @@ func (s *Server) createTask(w http.ResponseWriter, req *http.Request) {
 	http.Redirect(w, req, "/tasks/"+taskID, http.StatusSeeOther)
 }
 
-func (s *Server) renderCreateError(w http.ResponseWriter, message string) {
+func (s *Server) renderCreateError(w http.ResponseWriter, req *http.Request, message string) {
 	tasks, err := s.store.ListTasks(50)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	w.WriteHeader(http.StatusBadRequest)
-	s.render(w, "index", pageData{Mode: s.mode, Tasks: tasks, Error: message})
+	s.render(w, "index", pageData{Mode: s.mode, Tasks: tasks, Error: message, CSRF: csrfFromRequest(req)})
 }
 
 func parseAgentRoles(raw string) ([]domain.AgentRole, error) {
@@ -300,6 +327,7 @@ func (s *Server) taskDetail(w http.ResponseWriter, req *http.Request) {
 		http.NotFound(w, req)
 		return
 	}
+	data.CSRF = csrfFromRequest(req)
 	s.render(w, "detail", data)
 }
 
@@ -309,6 +337,7 @@ func (s *Server) taskFragment(w http.ResponseWriter, req *http.Request) {
 		http.NotFound(w, req)
 		return
 	}
+	data.CSRF = csrfFromRequest(req)
 	s.render(w, "panel", data)
 }
 
@@ -338,10 +367,16 @@ func (s *Server) taskEvents(w http.ResponseWriter, req *http.Request) {
 	defer unsubscribe()
 
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 
+	sessionID := sessionIDFromRequest(req)
 	send := func(e domain.Event) bool {
+		if s.auth != nil {
+			if _, valid := s.auth.session(sessionID, time.Now()); !valid {
+				return true
+			}
+		}
 		if e.ID <= afterID {
 			return false
 		}
@@ -384,10 +419,24 @@ func (s *Server) taskEvents(w http.ResponseWriter, req *http.Request) {
 				return
 			}
 		case <-heartbeat.C:
+			if s.auth != nil {
+				if _, valid := s.auth.session(sessionID, time.Now()); !valid {
+					return
+				}
+			}
 			fmt.Fprint(w, ": heartbeat\n\n")
 			flusher.Flush()
 		}
 	}
+}
+
+func (s *Server) logout(w http.ResponseWriter, req *http.Request) {
+	s.auth.deleteSession(sessionIDFromRequest(req))
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookieName, Value: "", Path: "/", HttpOnly: true, Secure: true,
+		SameSite: http.SameSiteLaxMode, MaxAge: -1,
+	})
+	http.Redirect(w, req, "/login", http.StatusSeeOther)
 }
 
 func (s *Server) cancelTask(w http.ResponseWriter, req *http.Request) {

@@ -45,8 +45,10 @@ func main() {
 	broker := events.NewBroker()
 	rn := runner.New(st, ag, broker, cfg.TaskTimeout, cfg.MaxConcurrency)
 	srv := &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           web.New(st, rn, broker, cfg.Mode()).Handler(),
+		Addr: cfg.Addr,
+		Handler: web.New(st, rn, broker, cfg.Mode(), web.AuthConfig{
+			Password: cfg.AccessPassword, TrustProxyHTTPS: cfg.AuthTrustProxyHTTPS,
+		}).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		// No WriteTimeout: SSE connections are long-lived.

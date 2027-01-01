@@ -30,6 +30,8 @@ API Key 只从环境变量读取，不落库、不进仓库。请求启用流式
 | --- | --- | --- |
 | `ADDR` | `:8080` | 监听地址 |
 | `DB_PATH` | `data/estuary.db` | SQLite 文件路径 |
+| `ACCESS_PASSWORD` | 空 | 设置至少 12 个字符的访问密码以启用登录保护；留空时关闭 |
+| `AUTH_TRUST_PROXY_HTTPS` | `false` | 仅在受信任的 TLS 终止代理后设置为 `true`，让应用接受代理的 HTTPS 标记 |
 | `LLM_API_KEY` | 空 | 设置后启用真实模型（需同时设置 `LLM_MODEL`） |
 | `LLM_MODEL` | 空 | 模型名 |
 | `LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容接口地址 |
@@ -107,10 +109,29 @@ docker build -t estuary-console .
 docker run -p 8080:8080 -v estuary-data:/data estuary-console
 ```
 
+### 公网访问保护
+
+设置 `ACCESS_PASSWORD`（至少 12 个字符，建议使用密码管理器生成的长随机密码）后，
+访问 `/login` 登录。未设置时不启用鉴权，保留原有本地使用方式。启用后所有应用路由
+都需要登录，包括任务页面、片段、创建/取消/克隆/重试操作、SSE、Markdown 导出和
+`/healthz`。登录失败后同一来源地址 15 分钟内最多尝试 5 次；登录会话保存在进程内，
+12 小时到期，登出或重启服务会使会话失效。
+
+密码仅从环境变量读取，不写入数据库或日志。会话 Cookie 使用 `Secure`、
+`HttpOnly` 和 `SameSite=Lax`；登录使用独立 CSRF token，任务操作表单也验证 CSRF token。
+设置密码后登录请求必须通过 HTTPS。当前 `cmd/server` 使用明文 HTTP listener，公网部署
+应由 TLS 反向代理终止 HTTPS。此时需显式设 `AUTH_TRUST_PROXY_HTTPS=true`，并配置代理**覆盖**
+`X-Forwarded-Proto` 为实际协议值，而不是透传客户端提供的值。此开关仅信任该头，不验证
+代理来源；务必用防火墙将应用监听端口限制为仅受信任代理可达，否则客户端可伪造协议头。
+反向代理还应强制 HTTP 跳转 HTTPS，并在代理侧启用登录限速。应用不会信任
+`X-Forwarded-For`，因此经代理访问时应用限速按代理的来源地址统计。会话不在多个进程间
+共享，部署时使用单个应用实例；重启后用户需要重新登录。不要将带密码保护的实例直接
+通过明文 HTTP 暴露到公网。
+
 ## 路线图
 
 - [x] LLM 流式输出（逐字推送到页面）
 - [x] 自定义 Agent 角色与数量
 - [x] 任务克隆重跑、结果导出 Markdown
-- [ ] 部署到公网时的访问密码
+- [x] 部署到公网时的访问密码
 - [ ] 多轮辩论模式（分析师 ↔ 挑刺者互驳后再总结）
