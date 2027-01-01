@@ -28,9 +28,16 @@ const (
 	RoleSummarizer = "summarizer"
 )
 
+type AgentRole struct {
+	Name         string
+	Instructions string
+	Count        int
+}
+
 type Task struct {
 	ID          string
 	Prompt      string
+	AgentRoles  []AgentRole
 	Status      Status
 	FinalOutput string
 	Error       string
@@ -45,6 +52,7 @@ type AgentRun struct {
 	TaskID           string
 	Role             string
 	Name             string
+	Instructions     string
 	Status           Status
 	Attempt          int
 	Output           string

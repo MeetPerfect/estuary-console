@@ -15,7 +15,7 @@ import (
 	"github.com/MeetPerfect/estuary-console/internal/store"
 )
 
-// Runner orchestrates one task: analyst and critic fan out in parallel,
+// Runner orchestrates one task: the configured agents fan out in parallel,
 // then the summarizer gathers whatever succeeded. Every state change is
 // persisted as an event first, then published to SSE subscribers, so a
 // page refresh can always replay progress from the database.
@@ -123,8 +123,10 @@ func (r *Runner) RunTask(ctx context.Context, taskID string) error {
 	if err != nil {
 		return err
 	}
-	byRole := indexRuns(runs)
-	analyst, critic, summarizer := byRole[domain.RoleAnalyst], byRole[domain.RoleCritic], byRole[domain.RoleSummarizer]
+	agents, summarizer, err := splitRuns(runs)
+	if err != nil {
+		return err
+	}
 
 	if err := r.store.MarkTaskRunning(taskID); err != nil {
 		return err
@@ -132,7 +134,7 @@ func (r *Runner) RunTask(ctx context.Context, taskID string) error {
 	r.emit(taskID, "task.started", map[string]any{"status": domain.StatusRunning})
 
 	var wg sync.WaitGroup
-	for _, run := range []domain.AgentRun{analyst, critic} {
+	for _, run := range agents {
 		wg.Add(1)
 		go func(run domain.AgentRun) {
 			defer wg.Done()
@@ -159,7 +161,10 @@ func (r *Runner) RetryRun(ctx context.Context, runID string) error {
 	if err != nil {
 		return err
 	}
-	summarizer := indexRuns(runs)[domain.RoleSummarizer]
+	_, summarizer, err := splitRuns(runs)
+	if err != nil {
+		return err
+	}
 
 	if err := r.store.MarkTaskRunning(task.ID); err != nil {
 		return err
@@ -186,24 +191,26 @@ func (r *Runner) RetryRun(ctx context.Context, runID string) error {
 	return r.gatherAndSummarize(ctx, task, summarizer)
 }
 
-// gatherAndSummarize runs the summarizer over whatever analyst/critic
-// produced and settles the task's final status.
+// gatherAndSummarize runs the summarizer over every configured agent and
+// settles the task's final status.
 func (r *Runner) gatherAndSummarize(ctx context.Context, task domain.Task, summarizer domain.AgentRun) error {
 	runs, err := r.store.ListRuns(task.ID)
 	if err != nil {
 		return err
 	}
-	byRole := indexRuns(runs)
-	analyst, critic := byRole[domain.RoleAnalyst], byRole[domain.RoleCritic]
+	agents, _, err := splitRuns(runs)
+	if err != nil {
+		return err
+	}
 
 	if ctx.Err() != nil {
 		_ = r.store.FinishRun(summarizer.ID, domain.StatusCanceled, "", "任务已取消", 0, 0)
 		return r.finishTask(task.ID, domain.StatusCanceled, "", "任务已取消")
 	}
 
-	var parts []string
+	parts := make([]string, 0, len(agents))
 	succeeded := 0
-	for _, run := range []domain.AgentRun{analyst, critic} {
+	for _, run := range agents {
 		if run.Status == domain.StatusSucceeded {
 			succeeded++
 			parts = append(parts, "【"+run.Name+"】\n"+run.Output)
@@ -213,7 +220,7 @@ func (r *Runner) gatherAndSummarize(ctx context.Context, task domain.Task, summa
 	}
 	if succeeded == 0 {
 		_ = r.store.FinishRun(summarizer.ID, domain.StatusCanceled, "", "前置 Agent 全部失败，跳过总结", 0, 0)
-		return r.finishTask(task.ID, domain.StatusFailed, "", "分析师与挑刺者均未成功")
+		return r.finishTask(task.ID, domain.StatusFailed, "", "所有工作 Agent 均未成功")
 	}
 
 	r.executeRun(ctx, task, summarizer, strings.Join(parts, "\n\n"))
@@ -228,7 +235,7 @@ func (r *Runner) gatherAndSummarize(ctx context.Context, task domain.Task, summa
 		return r.finishTask(task.ID, domain.StatusCanceled, "", "任务已取消")
 	case summary.Status != domain.StatusSucceeded:
 		return r.finishTask(task.ID, domain.StatusFailed, "", "总结者失败："+summary.Error)
-	case succeeded == 2:
+	case succeeded == len(agents):
 		return r.finishTask(task.ID, domain.StatusSucceeded, summary.Output, "")
 	default:
 		return r.finishTask(task.ID, domain.StatusPartial, summary.Output, "部分 Agent 未能完成，结论基于其余结果")
@@ -261,10 +268,12 @@ func (r *Runner) executeRun(ctx context.Context, task domain.Task, run domain.Ag
 	r.emit(task.ID, "agent.started", map[string]any{"run_id": run.ID, "role": run.Role, "attempt": run.Attempt})
 
 	out, err := r.agent.Run(ctx, agent.Input{
-		Role:    run.Role,
-		Prompt:  task.Prompt,
-		Context: contextText,
-		Attempt: run.Attempt,
+		Role:         run.Role,
+		Name:         run.Name,
+		Instructions: run.Instructions,
+		Prompt:       task.Prompt,
+		Context:      contextText,
+		Attempt:      run.Attempt,
 		OnDelta: func(delta string) {
 			r.emit(task.ID, "agent.delta", map[string]any{"run_id": run.ID, "role": run.Role, "delta": delta})
 		},
@@ -284,10 +293,23 @@ func (r *Runner) executeRun(ctx context.Context, task domain.Task, run domain.Ag
 	r.emit(task.ID, "agent.succeeded", map[string]any{"run_id": run.ID, "role": run.Role})
 }
 
-func indexRuns(runs []domain.AgentRun) map[string]domain.AgentRun {
-	byRole := make(map[string]domain.AgentRun, len(runs))
+func splitRuns(runs []domain.AgentRun) ([]domain.AgentRun, domain.AgentRun, error) {
+	var agents []domain.AgentRun
+	var summarizer domain.AgentRun
+	foundSummarizer := false
 	for _, run := range runs {
-		byRole[run.Role] = run
+		if run.Role == domain.RoleSummarizer {
+			if foundSummarizer {
+				return nil, domain.AgentRun{}, fmt.Errorf("task has multiple summarizer runs")
+			}
+			summarizer = run
+			foundSummarizer = true
+			continue
+		}
+		agents = append(agents, run)
 	}
-	return byRole
+	if !foundSummarizer {
+		return nil, domain.AgentRun{}, fmt.Errorf("task has no summarizer run")
+	}
+	return agents, summarizer, nil
 }
