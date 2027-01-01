@@ -13,6 +13,7 @@ const pageTemplates = `
   .sub { color: var(--muted); font-size: 13px; margin-bottom: 24px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 14px; }
   textarea { width:100%; min-height:96px; background:#0d1117; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:12px; font-size:15px; resize:vertical; }
+  select { background:#0d1117; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:7px; }
   button { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:9px 18px; font-size:14px; cursor:pointer; margin-top:12px; }
   button.secondary { background:transparent; border:1px solid var(--border); color:var(--text); }
   button.danger { background:transparent; border:1px solid var(--bad); color:var(--bad); }
@@ -40,7 +41,7 @@ const pageTemplates = `
 <title>Estuary Console · Agent 任务运行台</title>{{template "style"}}</head>
 <body><main>
   <h1>🌿 Estuary Console</h1>
-  <div class="sub">Agent 任务运行台 · 分析师与挑刺者并行，总结者收口 · 当前模式：{{.Mode}}</div>
+  <div class="sub">Agent 任务运行台 · 默认并行执行，也可选择分析师与挑战者多轮互驳 · 当前模型：{{.Mode}}</div>
 
   <div class="card">
     <form method="post" action="/tasks">
@@ -48,6 +49,22 @@ const pageTemplates = `
       <h2>自定义 Agent（可选）</h2>
       <textarea name="agent_roles" placeholder="产品经理|分析用户需求和产品价值|2&#10;风险审查员|重点识别方案中的风险并提出缓解措施|1" style="min-height:84px"></textarea>
       <div class="muted">每行填写“名称|角色指令|数量”；最多 5 种角色、每种 1–5 个、总数不超过 10。留空时使用默认分析师、挑刺者和总结者。角色指令中不能包含竖线。</div>
+      <h2>执行模式</h2>
+      <div class="row">
+        <label>模式
+          <select name="mode">
+            <option value="parallel">并行模式（默认）</option>
+            <option value="debate">多轮辩论模式</option>
+          </select>
+        </label>
+        <label>辩论轮数
+          <select name="debate_rounds">
+            <option value="2" selected>2 轮</option>
+            <option value="3">3 轮</option>
+          </select>
+        </label>
+      </div>
+      <div class="muted">辩论模式仅使用默认分析师和挑战者，限 2–3 轮；首轮并行，之后双方各自回应对方上一轮输出。自定义角色请使用并行模式。</div>
       {{if .Error}}<div class="error">{{.Error}}</div>{{end}}
       <button type="submit">启动任务</button>
       <span class="muted">小技巧：在问题里加 [fail-critic] 可以演示单个 Agent 失败与重试</span>
@@ -75,7 +92,9 @@ const pageTemplates = `
     <span class="grow"><strong>{{.Task.Prompt}}</strong></span>
     <span class="badge {{.Task.Status}}">{{statusLabel .Task.Status}}</span>
   </div>
-  <div class="muted" style="margin-top:8px">创建于 {{timeFmt .Task.CreatedAt}} · 模式：{{.Mode}}</div>
+  <div class="muted" style="margin-top:8px">创建于 {{timeFmt .Task.CreatedAt}} · 模型：{{.Mode}} · 执行模式：
+    {{if eq .Task.Mode "debate"}}多轮辩论（{{.Task.DebateRounds}} 轮）{{else}}并行{{end}}
+  </div>
   <div class="row" style="margin-top:12px">
     {{if eq .Task.Status "running"}}
     <form class="inline" method="post" action="/tasks/{{.Task.ID}}/cancel">
@@ -97,7 +116,7 @@ const pageTemplates = `
 {{range .Runs}}
 <div class="card">
   <div class="row">
-    <strong class="grow">{{.Name}}</strong>
+    <strong class="grow">{{if eq $.Task.Mode "debate"}}第 {{.Round}} 轮 · {{end}}{{.Name}}</strong>
     <span class="muted">第 {{.Attempt}} 次尝试 · 耗时 {{duration .Duration}}{{if .CompletionTokens}} · Token {{.PromptTokens}}+{{.CompletionTokens}}{{end}}</span>
     <span class="badge {{.Status}}">{{statusLabel .Status}}</span>
     {{if or (eq .Status "failed") (eq .Status "canceled")}}

@@ -81,7 +81,11 @@ func (m MockAgent) Run(ctx context.Context, in Input) (Output, error) {
 	case domain.RoleAnalyst:
 		text = fmt.Sprintf("【分析师 · Mock】针对「%s」：\n1. 先明确目标和约束，把问题拆成可验证的小步。\n2. 优先做最小可行版本，跑通后再迭代。\n3. 每一步都留验收标准，避免做到最后才发现方向错了。", in.Prompt)
 	case domain.RoleCritic:
-		text = fmt.Sprintf("【挑刺者 · Mock】针对「%s」，先泼三盆冷水：\n1. 范围容易膨胀，第一版必须砍到只剩核心路径。\n2. 外部依赖（接口、额度、网络）是最常见的翻车点，要有降级方案。\n3. 没有测试和日志，出了问题只能靠猜。", in.Prompt)
+		name := in.Name
+		if name == "" {
+			name = "挑刺者"
+		}
+		text = fmt.Sprintf("【%s · Mock】针对「%s」，先泼三盆冷水：\n1. 范围容易膨胀，第一版必须砍到只剩核心路径。\n2. 外部依赖（接口、额度、网络）是最常见的翻车点，要有降级方案。\n3. 没有测试和日志，出了问题只能靠猜。", name, in.Prompt)
 	case domain.RoleSummarizer:
 		text = "【总结者 · Mock】综合各 Agent 的意见，最终建议：先用最小范围跑通核心路径，把外部依赖做成可替换的接口并准备降级；每一步配验收标准和测试，风险点提前写进清单而不是事后补救。\n\n—— 以下为 Agent 原始意见 ——\n" + in.Context
 	default:
@@ -90,6 +94,9 @@ func (m MockAgent) Run(ctx context.Context, in Input) (Output, error) {
 			name = "自定义 Agent"
 		}
 		text = fmt.Sprintf("【%s · Mock】针对「%s」：\n角色要求：%s\n请基于该要求给出清晰、可执行的意见。", name, in.Prompt, in.Instructions)
+	}
+	if in.Context != "" && (in.Role == domain.RoleAnalyst || in.Role == domain.RoleCritic) {
+		text += "\n\n【回应对方上一轮】\n" + in.Context
 	}
 	if err := streamText(ctx, text, delay, in.OnDelta); err != nil {
 		return Output{}, err

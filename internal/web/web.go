@@ -98,7 +98,27 @@ func (s *Server) createTask(w http.ResponseWriter, req *http.Request) {
 		s.renderCreateError(w, err.Error())
 		return
 	}
-	taskID, err := s.startNewTask(prompt, agentRoles)
+	mode := strings.TrimSpace(req.Form.Get("mode"))
+	if mode == "" {
+		mode = domain.TaskModeParallel
+	}
+	debateRounds := 0
+	if mode == domain.TaskModeDebate {
+		roundsText := strings.TrimSpace(req.Form.Get("debate_rounds"))
+		if roundsText == "" {
+			roundsText = "2"
+		}
+		debateRounds, err = strconv.Atoi(roundsText)
+		if err != nil {
+			s.renderCreateError(w, "辩论轮数必须是 2 到 3 的整数。")
+			return
+		}
+	}
+	if err := domain.ValidateTaskConfig(mode, debateRounds, agentRoles); err != nil {
+		s.renderCreateError(w, err.Error())
+		return
+	}
+	taskID, err := s.startNewTask(prompt, agentRoles, mode, debateRounds)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -168,15 +188,39 @@ func parseAgentRoles(raw string) ([]domain.AgentRole, error) {
 
 // startNewTask creates either the three legacy runs or the configured roles,
 // always followed by one summarizer. Clone-and-rerun uses the same path.
-func (s *Server) startNewTask(prompt string, agentRoles []domain.AgentRole) (string, error) {
+func (s *Server) startNewTask(prompt string, agentRoles []domain.AgentRole, mode string, debateRounds int) (string, error) {
 	taskID := newID("task")
-	task := domain.Task{ID: taskID, Prompt: prompt, AgentRoles: agentRoles, Status: domain.StatusPending}
+	task := domain.Task{
+		ID: taskID, Prompt: prompt, AgentRoles: agentRoles, Mode: mode,
+		DebateRounds: debateRounds, Status: domain.StatusPending,
+	}
 	runs := make([]domain.AgentRun, 0)
 	if len(agentRoles) == 0 {
-		runs = append(runs,
-			domain.AgentRun{ID: newID("run"), TaskID: taskID, Role: domain.RoleAnalyst, Name: "分析师", Status: domain.StatusPending, Attempt: 1},
-			domain.AgentRun{ID: newID("run"), TaskID: taskID, Role: domain.RoleCritic, Name: "挑刺者", Status: domain.StatusPending, Attempt: 1},
-		)
+		rounds := 1
+		analystInstructions, challengerInstructions := "", ""
+		if mode == domain.TaskModeDebate {
+			rounds = debateRounds
+			analystInstructions = "你是一名分析师。针对用户问题给出结构化方案；若有挑战者上一轮的观点，请逐条回应，明确采纳、补充或反驳，再给出修订后的结论。用中文回答。"
+			challengerInstructions = "你是一名挑战者。若有分析师上一轮的方案，请指出其漏洞、风险和错误假设，也要承认合理部分并补充更稳健的方案。用中文回答。"
+		}
+		for round := 1; round <= rounds; round++ {
+			criticName := "挑刺者"
+			runRound := 0
+			if mode == domain.TaskModeDebate {
+				criticName = "挑战者"
+				runRound = round
+			}
+			runs = append(runs,
+				domain.AgentRun{
+					ID: newID("run"), TaskID: taskID, Role: domain.RoleAnalyst, Round: runRound,
+					Name: "分析师", Instructions: analystInstructions, Status: domain.StatusPending, Attempt: 1,
+				},
+				domain.AgentRun{
+					ID: newID("run"), TaskID: taskID, Role: domain.RoleCritic, Round: runRound,
+					Name: criticName, Instructions: challengerInstructions, Status: domain.StatusPending, Attempt: 1,
+				},
+			)
+		}
 	} else {
 		for i, role := range agentRoles {
 			for n := 1; n <= role.Count; n++ {
@@ -191,7 +235,14 @@ func (s *Server) startNewTask(prompt string, agentRoles []domain.AgentRole) (str
 			}
 		}
 	}
-	runs = append(runs, domain.AgentRun{ID: newID("run"), TaskID: taskID, Role: domain.RoleSummarizer, Name: "总结者", Status: domain.StatusPending, Attempt: 1})
+	summaryInstructions := ""
+	if mode == domain.TaskModeDebate {
+		summaryInstructions = "你是一名总结者。综合分析师与挑战者每一轮的意见和回应，提炼有依据的结论、关键步骤与主要风险；避免简单复述。用中文回答。"
+	}
+	runs = append(runs, domain.AgentRun{
+		ID: newID("run"), TaskID: taskID, Role: domain.RoleSummarizer,
+		Name: "总结者", Instructions: summaryInstructions, Status: domain.StatusPending, Attempt: 1,
+	})
 	if err := s.store.CreateTask(task, runs); err != nil {
 		return "", err
 	}
@@ -206,7 +257,7 @@ func (s *Server) cloneTask(w http.ResponseWriter, req *http.Request) {
 		http.NotFound(w, req)
 		return
 	}
-	taskID, err := s.startNewTask(orig.Prompt, orig.AgentRoles)
+	taskID, err := s.startNewTask(orig.Prompt, orig.AgentRoles, orig.Mode, orig.DebateRounds)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -283,6 +334,12 @@ func (s *Server) loadTask(id string) (pageData, error) {
 		}
 	}
 	sort.SliceStable(runs, func(i, j int) bool {
+		if runs[i].Role == domain.RoleSummarizer || runs[j].Role == domain.RoleSummarizer {
+			return runs[j].Role == domain.RoleSummarizer && runs[i].Role != domain.RoleSummarizer
+		}
+		if task.Mode == domain.TaskModeDebate && runs[i].Round != runs[j].Round {
+			return runs[i].Round < runs[j].Round
+		}
 		if rank(runs[i].Role) != rank(runs[j].Role) {
 			return rank(runs[i].Role) < rank(runs[j].Role)
 		}
@@ -437,6 +494,8 @@ func statusLabel(s domain.Status) string {
 		return "失败"
 	case domain.StatusCanceled:
 		return "已取消"
+	case domain.StatusSkipped:
+		return "未执行"
 	default:
 		return string(s)
 	}

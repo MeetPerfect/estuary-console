@@ -49,14 +49,31 @@ VALUES('run_legacy','task_legacy','analyst','分析师','succeeded',1,'2026-01-0
 	if err != nil {
 		t.Fatal(err)
 	}
-	if task.Prompt != "旧任务" || len(task.AgentRoles) != 0 {
+	if task.Prompt != "旧任务" || len(task.AgentRoles) != 0 ||
+		task.Mode != domain.TaskModeParallel || task.DebateRounds != 0 {
 		t.Fatalf("migrated legacy task = %+v, want preserved prompt and no custom roles", task)
 	}
 	run, err := st.GetRun("run_legacy")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.Role != domain.RoleAnalyst || run.Instructions != "" {
+	if run.Role != domain.RoleAnalyst || run.Instructions != "" || run.Round != 0 {
 		t.Fatalf("migrated legacy run = %+v, want existing role and empty instructions", run)
+	}
+}
+
+func TestCreateTaskRejectsInvalidPersistedConfiguration(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "invalid.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	err = st.CreateTask(domain.Task{
+		ID: "task_invalid", Prompt: "问题", Mode: domain.TaskModeDebate,
+		DebateRounds: 4, Status: domain.StatusPending,
+	}, nil)
+	if err == nil {
+		t.Fatal("CreateTask accepted an out-of-range debate configuration")
 	}
 }

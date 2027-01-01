@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 	id TEXT PRIMARY KEY,
 	prompt TEXT NOT NULL,
 	agent_roles TEXT NOT NULL DEFAULT '',
+	mode TEXT NOT NULL DEFAULT 'parallel',
+	debate_rounds INTEGER NOT NULL DEFAULT 0,
 	status TEXT NOT NULL,
 	final_output TEXT NOT NULL DEFAULT '',
 	error TEXT NOT NULL DEFAULT '',
@@ -56,6 +58,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
 	id TEXT PRIMARY KEY,
 	task_id TEXT NOT NULL REFERENCES tasks(id),
 	role TEXT NOT NULL,
+	round INTEGER NOT NULL DEFAULT 0,
 	name TEXT NOT NULL,
 	instructions TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL,
@@ -84,7 +87,16 @@ CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id, id);`)
 	if err := s.ensureColumn("tasks", "agent_roles", `ALTER TABLE tasks ADD COLUMN agent_roles TEXT NOT NULL DEFAULT ''`); err != nil {
 		return err
 	}
-	return s.ensureColumn("agent_runs", "instructions", `ALTER TABLE agent_runs ADD COLUMN instructions TEXT NOT NULL DEFAULT ''`)
+	if err := s.ensureColumn("tasks", "mode", `ALTER TABLE tasks ADD COLUMN mode TEXT NOT NULL DEFAULT 'parallel'`); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("tasks", "debate_rounds", `ALTER TABLE tasks ADD COLUMN debate_rounds INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("agent_runs", "instructions", `ALTER TABLE agent_runs ADD COLUMN instructions TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	return s.ensureColumn("agent_runs", "round", `ALTER TABLE agent_runs ADD COLUMN round INTEGER NOT NULL DEFAULT 0`)
 }
 
 func (s *Store) ensureColumn(table, column, alter string) error {
@@ -133,6 +145,15 @@ func parseTS(v sql.NullString) *time.Time {
 }
 
 func (s *Store) CreateTask(task domain.Task, runs []domain.AgentRun) error {
+	if task.Mode == "" {
+		task.Mode = domain.TaskModeParallel
+	}
+	if err := domain.ValidateTaskConfig(task.Mode, task.DebateRounds, task.AgentRoles); err != nil {
+		return fmt.Errorf("invalid task config: %w", err)
+	}
+	if err := validateDebateRuns(task, runs); err != nil {
+		return err
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -143,26 +164,64 @@ func (s *Store) CreateTask(task domain.Task, runs []domain.AgentRun) error {
 	if err != nil {
 		return fmt.Errorf("encode task agent roles: %w", err)
 	}
-	if _, err := tx.Exec(`INSERT INTO tasks(id,prompt,agent_roles,status,created_at,updated_at) VALUES(?,?,?,?,?,?)`,
-		task.ID, task.Prompt, string(roles), task.Status, now, now); err != nil {
+	if _, err := tx.Exec(`INSERT INTO tasks(id,prompt,agent_roles,mode,debate_rounds,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
+		task.ID, task.Prompt, string(roles), task.Mode, task.DebateRounds, task.Status, now, now); err != nil {
 		return err
 	}
 	for _, r := range runs {
-		if _, err := tx.Exec(`INSERT INTO agent_runs(id,task_id,role,name,instructions,status,attempt,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
-			r.ID, r.TaskID, r.Role, r.Name, r.Instructions, r.Status, r.Attempt, now, now); err != nil {
+		if _, err := tx.Exec(`INSERT INTO agent_runs(id,task_id,role,round,name,instructions,status,attempt,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			r.ID, r.TaskID, r.Role, r.Round, r.Name, r.Instructions, r.Status, r.Attempt, now, now); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-const taskCols = `id,prompt,agent_roles,status,final_output,error,created_at,updated_at,started_at,finished_at`
+func validateDebateRuns(task domain.Task, runs []domain.AgentRun) error {
+	if task.Mode != domain.TaskModeDebate {
+		return nil
+	}
+	found := make(map[string]bool, task.DebateRounds*2+1)
+	for _, run := range runs {
+		if run.TaskID != task.ID {
+			return fmt.Errorf("debate run %s belongs to a different task", run.ID)
+		}
+		key := fmt.Sprintf("%s:%d", run.Role, run.Round)
+		switch run.Role {
+		case domain.RoleAnalyst, domain.RoleCritic:
+			if run.Round < 1 || run.Round > task.DebateRounds {
+				return fmt.Errorf("debate run %s has invalid round %d", run.ID, run.Round)
+			}
+		case domain.RoleSummarizer:
+			if run.Round != 0 {
+				return fmt.Errorf("summarizer run must not belong to a debate round")
+			}
+		default:
+			return fmt.Errorf("unsupported role %q in debate task", run.Role)
+		}
+		if found[key] {
+			return fmt.Errorf("duplicate debate run for %s round %d", run.Role, run.Round)
+		}
+		found[key] = true
+	}
+	if len(found) != task.DebateRounds*2+1 || !found[fmt.Sprintf("%s:0", domain.RoleSummarizer)] {
+		return fmt.Errorf("debate task must have one analyst, challenger, and summarizer run for each configured round")
+	}
+	for round := 1; round <= task.DebateRounds; round++ {
+		if !found[fmt.Sprintf("%s:%d", domain.RoleAnalyst, round)] || !found[fmt.Sprintf("%s:%d", domain.RoleCritic, round)] {
+			return fmt.Errorf("debate task is missing a run for round %d", round)
+		}
+	}
+	return nil
+}
+
+const taskCols = `id,prompt,agent_roles,mode,debate_rounds,status,final_output,error,created_at,updated_at,started_at,finished_at`
 
 func scanTask(row interface{ Scan(...any) error }) (domain.Task, error) {
 	var t domain.Task
-	var status, created, updated, roles string
+	var status, created, updated, roles, mode string
 	var started, finished sql.NullString
-	err := row.Scan(&t.ID, &t.Prompt, &roles, &status, &t.FinalOutput, &t.Error, &created, &updated, &started, &finished)
+	err := row.Scan(&t.ID, &t.Prompt, &roles, &mode, &t.DebateRounds, &status, &t.FinalOutput, &t.Error, &created, &updated, &started, &finished)
 	if err != nil {
 		return t, err
 	}
@@ -172,6 +231,7 @@ func scanTask(row interface{ Scan(...any) error }) (domain.Task, error) {
 		}
 	}
 	t.Status = domain.Status(status)
+	t.Mode = mode
 	t.CreatedAt = *parseTS(sql.NullString{String: created, Valid: true})
 	t.UpdatedAt = *parseTS(sql.NullString{String: updated, Valid: true})
 	t.StartedAt = parseTS(started)
@@ -214,13 +274,13 @@ func (s *Store) FinishTask(id string, status domain.Status, finalOutput, errMsg 
 	return err
 }
 
-const runCols = `id,task_id,role,name,instructions,status,attempt,output,error,prompt_tokens,completion_tokens,created_at,updated_at,started_at,finished_at`
+const runCols = `id,task_id,role,round,name,instructions,status,attempt,output,error,prompt_tokens,completion_tokens,created_at,updated_at,started_at,finished_at`
 
 func scanRun(row interface{ Scan(...any) error }) (domain.AgentRun, error) {
 	var r domain.AgentRun
 	var status, created, updated string
 	var started, finished sql.NullString
-	err := row.Scan(&r.ID, &r.TaskID, &r.Role, &r.Name, &r.Instructions, &status, &r.Attempt, &r.Output, &r.Error,
+	err := row.Scan(&r.ID, &r.TaskID, &r.Role, &r.Round, &r.Name, &r.Instructions, &status, &r.Attempt, &r.Output, &r.Error,
 		&r.PromptTokens, &r.CompletionTokens, &created, &updated, &started, &finished)
 	if err != nil {
 		return r, err
@@ -238,7 +298,7 @@ func (s *Store) GetRun(id string) (domain.AgentRun, error) {
 }
 
 func (s *Store) ListRuns(taskID string) ([]domain.AgentRun, error) {
-	rows, err := s.db.Query(`SELECT `+runCols+` FROM agent_runs WHERE task_id=? ORDER BY created_at, role`, taskID)
+	rows, err := s.db.Query(`SELECT `+runCols+` FROM agent_runs WHERE task_id=? ORDER BY created_at, round, role`, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -273,6 +333,22 @@ func (s *Store) ResetRun(id string) error {
 	now := ts(time.Now())
 	_, err := s.db.Exec(`UPDATE agent_runs SET status=?,attempt=attempt+1,output='',error='',started_at=NULL,finished_at=NULL,updated_at=? WHERE id=?`,
 		domain.StatusPending, now, id)
+	return err
+}
+
+func (s *Store) SkipPendingDebateRuns(taskID string, afterRound int, reason string) error {
+	now := ts(time.Now())
+	_, err := s.db.Exec(`UPDATE agent_runs SET status=?,error=?,finished_at=?,updated_at=?
+		WHERE task_id=? AND role IN (?,?) AND round>? AND status=?`,
+		domain.StatusSkipped, reason, now, now, taskID, domain.RoleAnalyst, domain.RoleCritic, afterRound, domain.StatusPending)
+	return err
+}
+
+func (s *Store) ResetSkippedDebateRuns(taskID string) error {
+	now := ts(time.Now())
+	_, err := s.db.Exec(`UPDATE agent_runs SET status=?,error='',finished_at=NULL,updated_at=?
+		WHERE task_id=? AND role IN (?,?) AND status=?`,
+		domain.StatusPending, now, taskID, domain.RoleAnalyst, domain.RoleCritic, domain.StatusSkipped)
 	return err
 }
 

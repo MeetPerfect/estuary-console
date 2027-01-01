@@ -106,3 +106,16 @@ func TestMockAgentFailOnce(t *testing.T) {
 		t.Fatalf("retry should succeed: %v", err)
 	}
 }
+
+func TestMockAgentDebateUsesChallengerNameAndPriorOutput(t *testing.T) {
+	out, err := (MockAgent{}).Run(context.Background(), Input{
+		Role: domain.RoleCritic, Name: "挑战者", Prompt: "方案评估",
+		Context: "请回应对方观点：方案A", Attempt: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.Text, "挑战者") || !strings.Contains(out.Text, "方案A") {
+		t.Fatalf("mock debate output = %q, want challenger label and prior output", out.Text)
+	}
+}

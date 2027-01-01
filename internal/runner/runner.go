@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -15,10 +16,9 @@ import (
 	"github.com/MeetPerfect/estuary-console/internal/store"
 )
 
-// Runner orchestrates one task: the configured agents fan out in parallel,
-// then the summarizer gathers whatever succeeded. Every state change is
-// persisted as an event first, then published to SSE subscribers, so a
-// page refresh can always replay progress from the database.
+// Runner orchestrates parallel tasks or round-based debates, then has the
+// summarizer gather whatever succeeded. Every state change is persisted as
+// an event first, then published to SSE subscribers for replay.
 type Runner struct {
 	store   *store.Store
 	agent   agent.Agent
@@ -131,17 +131,25 @@ func (r *Runner) RunTask(ctx context.Context, taskID string) error {
 	if err := r.store.MarkTaskRunning(taskID); err != nil {
 		return err
 	}
-	r.emit(taskID, "task.started", map[string]any{"status": domain.StatusRunning})
+	r.emit(taskID, "task.started", map[string]any{
+		"status": domain.StatusRunning, "mode": task.Mode, "debate_rounds": task.DebateRounds,
+	})
 
-	var wg sync.WaitGroup
-	for _, run := range agents {
-		wg.Add(1)
-		go func(run domain.AgentRun) {
-			defer wg.Done()
-			r.executeRun(ctx, task, run, "")
-		}(run)
+	if task.Mode == domain.TaskModeDebate {
+		if err := r.executeDebateRounds(ctx, task); err != nil {
+			return err
+		}
+	} else {
+		var wg sync.WaitGroup
+		for _, run := range agents {
+			wg.Add(1)
+			go func(run domain.AgentRun) {
+				defer wg.Done()
+				r.executeRun(ctx, task, run, "")
+			}(run)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 
 	return r.gatherAndSummarize(ctx, task, summarizer)
 }
@@ -169,7 +177,10 @@ func (r *Runner) RetryRun(ctx context.Context, runID string) error {
 	if err := r.store.MarkTaskRunning(task.ID); err != nil {
 		return err
 	}
-	r.emit(task.ID, "task.started", map[string]any{"status": domain.StatusRunning, "retry_run_id": runID})
+	r.emit(task.ID, "task.started", map[string]any{
+		"status": domain.StatusRunning, "retry_run_id": runID,
+		"mode": task.Mode, "debate_rounds": task.DebateRounds,
+	})
 
 	if run.Role == domain.RoleSummarizer {
 		if err := r.store.ResetRun(run.ID); err != nil {
@@ -187,8 +198,120 @@ func (r *Runner) RetryRun(ctx context.Context, runID string) error {
 		return err
 	}
 	summarizer.Attempt++
+	if task.Mode == domain.TaskModeDebate {
+		if err := r.store.ResetSkippedDebateRuns(task.ID); err != nil {
+			return err
+		}
+		runs, err = r.store.ListRuns(task.ID)
+		if err != nil {
+			return err
+		}
+		contextText, err := debateRunContext(run, runs)
+		if err != nil {
+			return err
+		}
+		r.executeRun(ctx, task, run, contextText)
+		if err := r.executeDebateRounds(ctx, task); err != nil {
+			return err
+		}
+		return r.gatherAndSummarize(ctx, task, summarizer)
+	}
 	r.executeRun(ctx, task, run, "")
 	return r.gatherAndSummarize(ctx, task, summarizer)
+}
+
+func (r *Runner) executeDebateRounds(ctx context.Context, task domain.Task) error {
+	for round := 1; round <= task.DebateRounds; round++ {
+		if ctx.Err() != nil {
+			return r.store.SkipPendingDebateRuns(task.ID, round-1, "任务取消或超时，未执行后续辩论轮次")
+		}
+		runs, err := r.store.ListRuns(task.ID)
+		if err != nil {
+			return err
+		}
+		analyst, critic, err := debatePair(runs, round)
+		if err != nil {
+			return err
+		}
+		pair := []domain.AgentRun{analyst, critic}
+		contexts := make([]string, len(pair))
+		for i, run := range pair {
+			if run.Round > 1 {
+				contexts[i], err = debateRunContext(run, runs)
+				if err != nil {
+					return err
+				}
+			}
+		}
+
+		var wg sync.WaitGroup
+		for i, run := range pair {
+			if run.Status != domain.StatusPending {
+				continue
+			}
+			wg.Add(1)
+			go func(run domain.AgentRun, contextText string) {
+				defer wg.Done()
+				r.executeRun(ctx, task, run, contextText)
+			}(run, contexts[i])
+		}
+		wg.Wait()
+
+		runs, err = r.store.ListRuns(task.ID)
+		if err != nil {
+			return err
+		}
+		analyst, critic, err = debatePair(runs, round)
+		if err != nil {
+			return err
+		}
+		if analyst.Status != domain.StatusSucceeded || critic.Status != domain.StatusSucceeded {
+			if err := r.store.SkipPendingDebateRuns(task.ID, round, "前序辩论轮次未完整成功，未执行后续轮次"); err != nil {
+				return err
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+func debatePair(runs []domain.AgentRun, round int) (domain.AgentRun, domain.AgentRun, error) {
+	var analyst, critic domain.AgentRun
+	foundAnalyst, foundCritic := false, false
+	for _, run := range runs {
+		if run.Round != round {
+			continue
+		}
+		switch run.Role {
+		case domain.RoleAnalyst:
+			analyst, foundAnalyst = run, true
+		case domain.RoleCritic:
+			critic, foundCritic = run, true
+		}
+	}
+	if !foundAnalyst || !foundCritic {
+		return domain.AgentRun{}, domain.AgentRun{}, fmt.Errorf("task is missing a debate run for round %d", round)
+	}
+	return analyst, critic, nil
+}
+
+func debateRunContext(run domain.AgentRun, runs []domain.AgentRun) (string, error) {
+	if run.Round <= 1 {
+		return "", nil
+	}
+	opponentRole := domain.RoleAnalyst
+	if run.Role == domain.RoleAnalyst {
+		opponentRole = domain.RoleCritic
+	}
+	for _, opponent := range runs {
+		if opponent.Role == opponentRole && opponent.Round == run.Round-1 {
+			if opponent.Status != domain.StatusSucceeded {
+				return "", fmt.Errorf("round %d cannot use unsuccessful opposing output from round %d", run.Round, opponent.Round)
+			}
+			return "请基于对方上一轮的观点进行回应，明确说明采纳、补充或反驳之处：\n" + opponent.Output, nil
+		}
+	}
+	return "", fmt.Errorf("task is missing the opposing output for round %d", run.Round-1)
 }
 
 // gatherAndSummarize runs the summarizer over every configured agent and
@@ -204,8 +327,11 @@ func (r *Runner) gatherAndSummarize(ctx context.Context, task domain.Task, summa
 	}
 
 	if ctx.Err() != nil {
-		_ = r.store.FinishRun(summarizer.ID, domain.StatusCanceled, "", "任务已取消", 0, 0)
-		return r.finishTask(task.ID, domain.StatusCanceled, "", "任务已取消")
+		_ = r.store.FinishRun(summarizer.ID, domain.StatusCanceled, "", stopReason(ctx), 0, 0)
+		r.emit(task.ID, "agent.canceled", map[string]any{
+			"run_id": summarizer.ID, "role": summarizer.Role, "round": summarizer.Round,
+		})
+		return r.finishTask(task.ID, domain.StatusCanceled, "", stopReason(ctx))
 	}
 
 	parts := make([]string, 0, len(agents))
@@ -213,9 +339,17 @@ func (r *Runner) gatherAndSummarize(ctx context.Context, task domain.Task, summa
 	for _, run := range agents {
 		if run.Status == domain.StatusSucceeded {
 			succeeded++
-			parts = append(parts, "【"+run.Name+"】\n"+run.Output)
+			if task.Mode == domain.TaskModeDebate {
+				parts = append(parts, fmt.Sprintf("【第 %d 轮 · %s】\n%s", run.Round, run.Name, run.Output))
+			} else {
+				parts = append(parts, "【"+run.Name+"】\n"+run.Output)
+			}
 		} else {
-			parts = append(parts, "【"+run.Name+"】未能完成（"+string(run.Status)+"）："+run.Error)
+			if task.Mode == domain.TaskModeDebate {
+				parts = append(parts, fmt.Sprintf("【第 %d 轮 · %s】未能完成（%s）：%s", run.Round, run.Name, run.Status, run.Error))
+			} else {
+				parts = append(parts, "【"+run.Name+"】未能完成（"+string(run.Status)+"）："+run.Error)
+			}
 		}
 	}
 	if succeeded == 0 {
@@ -232,7 +366,7 @@ func (r *Runner) gatherAndSummarize(ctx context.Context, task domain.Task, summa
 	}
 	switch {
 	case ctx.Err() != nil || summary.Status == domain.StatusCanceled:
-		return r.finishTask(task.ID, domain.StatusCanceled, "", "任务已取消")
+		return r.finishTask(task.ID, domain.StatusCanceled, "", stopReason(ctx))
 	case summary.Status != domain.StatusSucceeded:
 		return r.finishTask(task.ID, domain.StatusFailed, "", "总结者失败："+summary.Error)
 	case succeeded == len(agents):
@@ -256,8 +390,10 @@ func (r *Runner) executeRun(ctx context.Context, task domain.Task, run domain.Ag
 	case r.sem <- struct{}{}:
 		defer func() { <-r.sem }()
 	case <-ctx.Done():
-		_ = r.store.FinishRun(run.ID, domain.StatusCanceled, "", "任务已取消", 0, 0)
-		r.emit(task.ID, "agent.canceled", map[string]any{"run_id": run.ID, "role": run.Role})
+		_ = r.store.FinishRun(run.ID, domain.StatusCanceled, "", stopReason(ctx), 0, 0)
+		r.emit(task.ID, "agent.canceled", map[string]any{
+			"run_id": run.ID, "role": run.Role, "round": run.Round,
+		})
 		return
 	}
 
@@ -265,7 +401,9 @@ func (r *Runner) executeRun(ctx context.Context, task domain.Task, run domain.Ag
 		log.Printf("mark run %s running: %v", run.ID, err)
 		return
 	}
-	r.emit(task.ID, "agent.started", map[string]any{"run_id": run.ID, "role": run.Role, "attempt": run.Attempt})
+	r.emit(task.ID, "agent.started", map[string]any{
+		"run_id": run.ID, "role": run.Role, "round": run.Round, "attempt": run.Attempt,
+	})
 
 	out, err := r.agent.Run(ctx, agent.Input{
 		Role:         run.Role,
@@ -275,7 +413,9 @@ func (r *Runner) executeRun(ctx context.Context, task domain.Task, run domain.Ag
 		Context:      contextText,
 		Attempt:      run.Attempt,
 		OnDelta: func(delta string) {
-			r.emit(task.ID, "agent.delta", map[string]any{"run_id": run.ID, "role": run.Role, "delta": delta})
+			r.emit(task.ID, "agent.delta", map[string]any{
+				"run_id": run.ID, "role": run.Role, "round": run.Round, "delta": delta,
+			})
 		},
 	})
 	if err != nil {
@@ -285,12 +425,25 @@ func (r *Runner) executeRun(ctx context.Context, task domain.Task, run domain.Ag
 			status = domain.StatusCanceled
 			eventType = "agent.canceled"
 		}
-		_ = r.store.FinishRun(run.ID, status, "", err.Error(), 0, 0)
-		r.emit(task.ID, eventType, map[string]any{"run_id": run.ID, "role": run.Role, "error": err.Error()})
+		errorText := err.Error()
+		if ctx.Err() != nil {
+			errorText = stopReason(ctx)
+		}
+		_ = r.store.FinishRun(run.ID, status, "", errorText, 0, 0)
+		r.emit(task.ID, eventType, map[string]any{
+			"run_id": run.ID, "role": run.Role, "round": run.Round, "error": errorText,
+		})
 		return
 	}
 	_ = r.store.FinishRun(run.ID, domain.StatusSucceeded, out.Text, "", out.PromptTokens, out.CompletionTokens)
-	r.emit(task.ID, "agent.succeeded", map[string]any{"run_id": run.ID, "role": run.Role})
+	r.emit(task.ID, "agent.succeeded", map[string]any{"run_id": run.ID, "role": run.Role, "round": run.Round})
+}
+
+func stopReason(ctx context.Context) string {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return "任务超时"
+	}
+	return "任务已取消"
 }
 
 func splitRuns(runs []domain.AgentRun) ([]domain.AgentRun, domain.AgentRun, error) {

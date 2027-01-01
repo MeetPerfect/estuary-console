@@ -174,6 +174,103 @@ func TestCustomAgentRolesAndClone(t *testing.T) {
 	}
 }
 
+func TestDebateTaskConfigurationCloneSSEAndPage(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	broker := events.NewBroker()
+	rn := runner.New(st, agent.MockAgent{Delay: time.Millisecond}, broker, 30*time.Second, 3)
+	srv := httptest.NewServer(New(st, rn, broker, "Mock").Handler())
+	defer srv.Close()
+	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+
+	resp, err := client.PostForm(srv.URL+"/tasks", url.Values{
+		"prompt":        {"检查新方案"},
+		"mode":          {domain.TaskModeDebate},
+		"debate_rounds": {"3"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	location := resp.Header.Get("Location")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("create debate task: status = %d", resp.StatusCode)
+	}
+	taskID := strings.TrimPrefix(location, "/tasks/")
+	task, err := st.GetTask(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Mode != domain.TaskModeDebate || task.DebateRounds != 3 {
+		t.Fatalf("persisted debate config = mode %q rounds %d", task.Mode, task.DebateRounds)
+	}
+	runs, err := st.ListRuns(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 7 {
+		t.Fatalf("debate runs = %d, want 6 role runs and a summarizer", len(runs))
+	}
+	for _, run := range runs {
+		if run.Role != domain.RoleSummarizer && (run.Round < 1 || run.Round > 3) {
+			t.Fatalf("debate run has invalid round: %+v", run)
+		}
+		if run.Role == domain.RoleCritic && run.Name != "挑战者" {
+			t.Fatalf("debate critic name = %q, want 挑战者", run.Name)
+		}
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		task, err = st.GetTask(taskID)
+		if err == nil && task.Status.Terminal() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("debate task did not finish, status=%s err=%v", task.Status, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	resp, err = http.Get(srv.URL + location + "/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), `"round":3`) || !strings.Contains(string(body), "task.finished") {
+		t.Fatalf("SSE replay missing debate round metadata or terminal event:\n%s", body)
+	}
+	resp, err = http.Get(srv.URL + location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), "多轮辩论（3 轮）") || !strings.Contains(string(body), "第 3 轮 · 挑战者") {
+		t.Fatalf("debate detail page missing mode or round labels")
+	}
+
+	resp, err = client.Post(srv.URL+location+"/clone", "application/x-www-form-urlencoded", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloneLocation := resp.Header.Get("Location")
+	resp.Body.Close()
+	clone, err := st.GetTask(strings.TrimPrefix(cloneLocation, "/tasks/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clone.Mode != task.Mode || clone.DebateRounds != task.DebateRounds || clone.Prompt != task.Prompt {
+		t.Fatalf("cloned debate config = %+v, want mode %q rounds %d prompt %q", clone, task.Mode, task.DebateRounds, task.Prompt)
+	}
+}
+
 func TestCreateTaskRejectsInvalidAgentRoles(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -195,6 +292,33 @@ func TestCreateTaskRejectsInvalidAgentRoles(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid role config status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestCreateTaskRejectsInvalidDebateConfiguration(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	broker := events.NewBroker()
+	rn := runner.New(st, agent.MockAgent{Delay: time.Millisecond}, broker, 30*time.Second, 3)
+	srv := httptest.NewServer(New(st, rn, broker, "Mock").Handler())
+	defer srv.Close()
+
+	for _, form := range []url.Values{
+		{"prompt": {"问题"}, "mode": {domain.TaskModeDebate}, "debate_rounds": {"1"}},
+		{"prompt": {"问题"}, "mode": {domain.TaskModeDebate}, "debate_rounds": {"4"}},
+		{"prompt": {"问题"}, "mode": {domain.TaskModeDebate}, "debate_rounds": {"2"}, "agent_roles": {"审查员|识别风险|1"}},
+	} {
+		resp, err := http.PostForm(srv.URL+"/tasks", form)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("invalid debate config status = %d, want 400 for %v", resp.StatusCode, form)
+		}
 	}
 }
 
