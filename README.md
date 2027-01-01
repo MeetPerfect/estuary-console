@@ -79,6 +79,8 @@ POST /tasks                    创建并启动任务（表单 prompt）
 GET  /tasks/{id}               任务详情页
 GET  /tasks/{id}/events        SSE 实时进度（支持 Last-Event-ID 补齐）
 POST /tasks/{id}/cancel        取消任务
+POST /tasks/{id}/clone         克隆重跑（用原问题创建新任务）
+GET  /tasks/{id}/export.md     导出任务结果为 Markdown 文件
 POST /agent-runs/{id}/retry    重试单个失败/取消的 Agent
 GET  /healthz                  健康检查
 ```
@@ -95,6 +97,6 @@ docker run -p 8080:8080 -v estuary-data:/data estuary-console
 
 - [x] LLM 流式输出（逐字推送到页面）
 - [ ] 自定义 Agent 角色与数量
-- [ ] 任务克隆重跑、结果导出 Markdown
+- [x] 任务克隆重跑、结果导出 Markdown
 - [ ] 部署到公网时的访问密码
 - [ ] 多轮辩论模式（分析师 ↔ 挑刺者互驳后再总结）
